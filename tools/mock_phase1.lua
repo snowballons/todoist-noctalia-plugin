@@ -123,6 +123,13 @@ noctalia = {
 			if type(v) ~= "table" then
 				return "@encoded"
 			end
+			-- A Sync batch is an array of tables; keep it addressable so the fake
+			-- /sync route can read the commands back verbatim.
+			if type(v[1]) == "table" then
+				local enc = "@list" .. tostring(#v)
+				body_map[enc] = v
+				return enc
+			end
 			if type(v.text) == "string" then
 				return "QADD:" .. v.text
 			end
@@ -228,7 +235,7 @@ local calls = {}
 -- A plain fault persists until the test clears it; "_once" fires on the first
 -- call only (so a retry can succeed); "transport_lost" applies the mutation and
 -- then drops the response, which is what the confirming GET has to recover.
-local fault = { filter_overdue = false, quick = false, close = false, reopen = false, delete = false, update = false, move = false }
+local fault = { filter_overdue = false, quick = false, close = false, reopen = false, delete = false, update = false, move = false, sync = false }
 
 -- Resolve a fault for this call, clearing one-shot variants.
 local function takeFault(name)
@@ -442,6 +449,49 @@ function route(req)
 		}
 		MUT.tasks[t.id] = t
 		return resp(200, t)
+	end
+
+	-- Sync batch: form-encoded `commands=<urlencoded JSON>`; answers one
+	-- status per command uuid, as the real endpoint does.
+	if method == "POST" and path == "/sync" then
+		if fault.sync == "transport" then
+			return resp(0, nil)
+		end
+		if fault.sync == "http500" then
+			return resp(500, { error = "boom" })
+		end
+		if fault.sync == "http400" then
+			return resp(400, { error = "Invalid command" })
+		end
+		local raw = tostring(req.body or ""):match("^commands=(.*)$")
+		local commands = raw ~= nil and body_map[urlDecode(raw)] or nil
+		if type(commands) ~= "table" then
+			return resp(400, { error = "commands required" })
+		end
+		local status = {}
+		for _, cmd in ipairs(commands) do
+			local uuid = tostring(cmd.uuid)
+			local id = tostring((cmd.args or {}).id)
+			local task = MUT.tasks[id]
+			if cmd.type == "item_close" then
+				if task == nil then
+					status[uuid] = { error = "not found", error_code = 404 }
+				else
+					task.checked = true
+					status[uuid] = "ok"
+				end
+			elseif cmd.type == "item_uncomplete" then
+				if task == nil then
+					status[uuid] = { error = "not found", error_code = 404 }
+				else
+					task.checked = false
+					status[uuid] = "ok"
+				end
+			else
+				status[uuid] = { error = "unknown command type" }
+			end
+		end
+		return resp(200, { sync_status = status })
 	end
 
 	local mtask = path:match("^/tasks/([^/]+)$")
@@ -2400,6 +2450,215 @@ check("the stray child is kept", (function()
 	local v = s21b.views["project:p-kids"]
 	return v ~= nil and v.tasks[1] ~= nil and v.tasks[1].id == "kid-stray"
 end)())
+
+-- ── T22: batch completion (Issue 5) ──────────────────────────
+print("\n== T22 batch complete ==")
+env = { TODOIST_API_TOKEN = "valid-token" }
+cfg.token = ""
+cfg.token_file = ""
+cfg.max_retries = 1
+fault.sync = false
+local api22 = require("./lib/api.luau")
+
+calls = {}
+local synced = invoke(api22.syncCommands, "tok", { { type = "item_close", uuid = "u1", args = { id = "t1" } } })
+check("syncCommands ok", synced and synced.ok == true, synced and synced.err and synced.err.kind)
+check("syncCommands POSTs /sync", calls[1] ~= nil and calls[1].method == "POST" and calls[1].url:find("/api/v1/sync", 1, true) ~= nil, calls[1] and calls[1].url)
+check("syncCommands sends a form body", calls[1] ~= nil and calls[1].body:find("^commands=") ~= nil, calls[1] and calls[1].body)
+check("syncCommands sets the form content type", (function()
+	for _, h in ipairs((calls[1] and calls[1].headers) or {}) do
+		if h == "Content-Type: application/x-www-form-urlencoded" then
+			return true
+		end
+	end
+	return false
+end)())
+
+calls = {}
+local noCmd = invoke(api22.syncCommands, "tok", {})
+check("syncCommands rejects an empty batch", noCmd and noCmd.ok == false and noCmd.err.kind == "validation", noCmd and noCmd.err and noCmd.err.kind)
+check("syncCommands empty batch sends no HTTP", #calls == 0, #calls)
+
+T_OVERDUE.checked = false
+T_TODAY.checked = false
+MUT.tasks.t1, MUT.tasks.t2, MUT.tasks.t3 = T_OVERDUE, T_TODAY, T_INBOX
+loadService()
+update()
+calls = {}
+fire("cmd.panel", { seq = 800, op = "tasks.complete_many", args = { ids = { "t1", "t2", "t1" } } })
+local ev22 = getState("evt.panel")
+local s22 = getState("todoist")
+check("batch replies ok", ev22 ~= nil and ev22.seq == 800 and ev22.ok == true, ev22 and ev22.err and ev22.err.kind)
+check("batch sends exactly one sync request", countCalls(function(c)
+	return c.method == "POST" and c.url:find("/api/v1/sync", 1, true) ~= nil
+end) == 1, #calls)
+check("batch sends no per-task close", countCalls(function(c)
+	return c.method == "POST" and c.url:find("/close", 1, true) ~= nil
+end) == 0)
+check("batch dedupes the ids", ev22 ~= nil and ev22.data ~= nil and ev22.data.count == 2, ev22 and ev22.data and ev22.data.count)
+check("batch removes both rows from the views", s22.views.today.count == 0 and s22.views.overdue.count == 0, s22.views.today.count)
+check("batch reports no failures", ev22 ~= nil and ev22.data ~= nil and #ev22.data.failed == 0)
+check("batch counts are recomputed", s22.counts.today == 0 and s22.counts.overdue == 0)
+
+-- guards
+calls = {}
+fire("cmd.panel", { seq = 803, op = "tasks.complete_many", args = { ids = {} } })
+local evGuard = getState("evt.panel")
+check("an empty selection is validation", evGuard ~= nil and evGuard.ok == false and evGuard.err.kind == "validation", evGuard and evGuard.err and evGuard.err.kind)
+check("an empty selection sends no HTTP", #calls == 0, #calls)
+
+-- the Sync endpoint itself refusing the request falls back to REST closes
+T_OVERDUE.checked = false
+T_TODAY.checked = false
+MUT.tasks.t1, MUT.tasks.t2 = T_OVERDUE, T_TODAY
+loadService()
+update()
+calls = {}
+fault.sync = "http400"
+fire("cmd.panel", { seq = 801, op = "tasks.complete_many", args = { ids = { "t1", "t2" } } })
+local evFallback = getState("evt.panel")
+check("a refused sync batch falls back to REST", countCalls(function(c)
+	return c.method == "POST" and c.url:find("/close", 1, true) ~= nil
+end) == 2, countCalls(function(c)
+	return c.method == "POST" and c.url:find("/close", 1, true) ~= nil
+end))
+check("the fallback still completes the batch", evFallback ~= nil and evFallback.ok == true and evFallback.data ~= nil and evFallback.data.count == 2, evFallback and evFallback.data and evFallback.data.count)
+fault.sync = false
+
+-- a transport failure leaves the outcome unknown and the rows in place
+T_OVERDUE.checked = false
+T_TODAY.checked = false
+MUT.tasks.t1, MUT.tasks.t2 = T_OVERDUE, T_TODAY
+loadService()
+update()
+calls = {}
+fault.sync = "transport"
+fire("cmd.panel", { seq = 802, op = "tasks.complete_many", args = { ids = { "t1" } } })
+drainTimers(4)
+local evUnk = getState("evt.panel")
+check("a lost sync batch is an unknown outcome", evUnk ~= nil and evUnk.ok == false and evUnk.unknown_outcome == true, evUnk and evUnk.err and evUnk.err.kind)
+check("a lost sync batch keeps the rows", getState("todoist").views.today.count == 2, getState("todoist").views.today.count)
+fault.sync = false
+
+-- undo restores the batch through the sequential reopen path
+T_OVERDUE.checked = true
+T_TODAY.checked = true
+MUT.tasks.t1, MUT.tasks.t2 = T_OVERDUE, T_TODAY
+loadService()
+update()
+calls = {}
+fire("cmd.panel", { seq = 804, op = "tasks.reopen_many", args = { ids = { "t1", "t2" } } })
+local evReopen = getState("evt.panel")
+check("reopen_many replies ok", evReopen ~= nil and evReopen.seq == 804 and evReopen.ok == true, evReopen and evReopen.err and evReopen.err.kind)
+check("reopen_many reopens each id", countCalls(function(c)
+	return c.method == "POST" and c.url:find("/reopen", 1, true) ~= nil
+end) == 2)
+check("reopen_many reports both", evReopen.data ~= nil and evReopen.data.count == 2, evReopen and evReopen.data and evReopen.data.count)
+check("reopen_many clears checked in the cache", T_OVERDUE.checked == false and T_TODAY.checked == false)
+
+-- ── T23: select mode (panel) ─────────────────────────────────
+print("\n== T23 select mode ==")
+state_store["open_task"] = nil
+state_store["cmd.panel"] = nil
+local p23 = { id = "sp", content = "Parent task", p = 4, url = "u" }
+local c23 = { id = "sc", content = "Child task", p = 4, url = "u", parent_id = "sp" }
+local o23 = { id = "so", content = "Other task", p = 4, url = "u" }
+state_store["todoist"] = {
+	schema = 1,
+	token_configured = true,
+	view = "inbox",
+	tasks = { p23, c23, o23 },
+	views = { inbox = { tasks = { p23, c23, o23 }, count = 3 } },
+	projects = {},
+	counts = {},
+	defaults = {},
+	fetched_at = 0,
+}
+assert(loadfile(PLUGIN_DIR .. "panel.luau"))()
+onOpen({})
+settlePanel()
+local selBtn = findButton(function(p)
+	return p.tooltip == "ui.panel.select.tooltip"
+end)
+check("the header exposes a select toggle", selBtn ~= nil)
+if selBtn then
+	selBtn.props.onClick()
+end
+check("select mode shows its footer", hasLabelText("ui.panel.select.count"))
+check("select mode hides Quick Add", findInput(function(p)
+	return p.placeholder == "ui.panel.quick.placeholder"
+end) == nil)
+
+state_store["cmd.panel"] = nil
+if rowOf("sp") then
+	rowOf("sp").props.onClick()
+end
+if rowOf("sc") then
+	rowOf("sc").props.onClick()
+end
+local completeBtn = findButton(function(p)
+	return p.text == "ui.panel.complete" and p.enabled == true
+end)
+check("the footer offers Complete once something is selected", completeBtn ~= nil)
+if completeBtn then
+	completeBtn.props.onClick()
+end
+local bcmd = getState("cmd.panel")
+check("select mode sends tasks.complete_many", bcmd ~= nil and bcmd.op == "tasks.complete_many", bcmd and bcmd.op)
+check("a selected child of a selected parent is left out", bcmd ~= nil and bcmd.args ~= nil and #bcmd.args.ids == 1 and bcmd.args.ids[1] == "sp", bcmd and bcmd.args and bcmd.args.ids and #bcmd.args.ids)
+
+if bcmd ~= nil then
+	fire("evt.panel", { seq = bcmd.seq, op = "tasks.complete_many", ok = true, data = { completed = { "sp" }, failed = {}, count = 1 } })
+end
+check("a successful batch returns to the list", findInput(function(p)
+	return p.placeholder == "ui.panel.quick.placeholder"
+end) ~= nil)
+check("a successful batch offers undo", hasLabelText("ui.panel.undo.completed_many"))
+
+-- a partial failure keeps the failures selected and reports both counts
+state_store["todoist"] = {
+	schema = 1,
+	token_configured = true,
+	view = "inbox",
+	tasks = { p23, o23 },
+	views = { inbox = { tasks = { p23, o23 }, count = 2 } },
+	projects = {},
+	counts = {},
+	defaults = {},
+	fetched_at = 0,
+}
+fire("todoist", state_store["todoist"])
+local selBtn2 = findButton(function(p)
+	return p.tooltip == "ui.panel.select.tooltip"
+end)
+if selBtn2 then
+	selBtn2.props.onClick()
+end
+if rowOf("sp") then
+	rowOf("sp").props.onClick()
+end
+if rowOf("so") then
+	rowOf("so").props.onClick()
+end
+state_store["cmd.panel"] = nil
+local completeBtn2 = findButton(function(p)
+	return p.text == "ui.panel.complete" and p.enabled == true
+end)
+if completeBtn2 then
+	completeBtn2.props.onClick()
+end
+local bcmd2 = getState("cmd.panel")
+check("the second batch carries both ids", bcmd2 ~= nil and bcmd2.args ~= nil and #bcmd2.args.ids == 2, bcmd2 and bcmd2.args and bcmd2.args.ids and #bcmd2.args.ids)
+if bcmd2 ~= nil then
+	fire("evt.panel", {
+		seq = bcmd2.seq,
+		op = "tasks.complete_many",
+		ok = false,
+		err = { kind = "server" },
+		data = { completed = { "sp" }, failed = { { id = "so", err = { kind = "server" } } }, count = 1 },
+	})
+end
+check("a partial failure keeps the failed row selected", hasLabelText("ui.panel.select.partial"))
 
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

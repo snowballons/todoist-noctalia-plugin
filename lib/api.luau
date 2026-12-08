@@ -101,30 +101,25 @@ function M.buildQuery(params, cursor)
 end
 
 -- ── single request ──────────────────────────────────────────────
--- cb({ ok, status, data, err = { kind, status, message } })
--- body may be nil (GET / DELETE without payload).
+-- Shared transport. `payload` is already encoded and `contentType` is explicit
+-- because the Sync endpoint takes a form-encoded body while every REST call is
+-- JSON.
 --
 -- POST with an empty body is special: noctalia.http's curl path sets
 -- CURLOPT_POST but only sets CURLOPT_POSTFIELDS when the body is non-empty.
 -- Without POSTFIELDS, libcurl reads the request body from stdin and blocks
 -- the shell's main thread — the Complete/Reopen freeze. Body-less POSTs
 -- (close/reopen) therefore send "{}"; Todoist accepts it (live-verified).
-function M.request(token, method, path, body, cb)
+local function send(token, method, path, payload, contentType, cb)
 	local headers = {
 		M.authHeader(token),
 		"Accept: application/json",
 	}
-	local payload = ""
-	if body ~= nil then
-		local encoded, err = noctalia.json.encode(body)
-		if not encoded then
-			cb({ ok = false, status = 0, err = { kind = "validation", status = 0, message = tostring(err) } })
-			return
-		end
-		payload = encoded
-		table.insert(headers, "Content-Type: application/json")
+	local body = payload
+	if body ~= nil and body ~= "" then
+		table.insert(headers, "Content-Type: " .. (contentType or "application/json"))
 	elseif method == "POST" then
-		payload = "{}"
+		body = "{}"
 		table.insert(headers, "Content-Type: application/json")
 	end
 
@@ -142,7 +137,7 @@ function M.request(token, method, path, body, cb)
 	local accepted = noctalia.http({
 		url = M.BASE .. path,
 		method = method,
-		body = payload,
+		body = body,
 		headers = headers,
 		follow_redirects = false,
 	}, function(res)
@@ -170,6 +165,41 @@ function M.request(token, method, path, body, cb)
 	if not accepted then
 		finish({ ok = false, status = 0, err = { kind = "network", status = 0, message = "request not accepted" } })
 	end
+end
+
+-- cb({ ok, status, data, err = { kind, status, message } })
+-- body may be nil (GET / DELETE without payload); otherwise it is JSON-encoded.
+function M.request(token, method, path, body, cb)
+	-- "" not nil: callers have always handed GET/DELETE an empty body, and the
+	-- runtime distinguishes the two.
+	local payload = ""
+	if body ~= nil then
+		local encoded, err = noctalia.json.encode(body)
+		if not encoded then
+			cb({ ok = false, status = 0, err = { kind = "validation", status = 0, message = tostring(err) } })
+			return
+		end
+		payload = encoded
+	end
+	send(token, method, path, payload, "application/json", cb)
+end
+
+-- Sync batch. One request carries up to 100 commands, each with a client uuid;
+-- Todoist skips a uuid it has already applied, so replaying the exact same
+-- batch is safe in a way that REST v1 offers no equivalent for. This is the
+-- only endpoint here that is form-encoded: the body is
+-- `commands=<urlencoded JSON array>`.
+function M.syncCommands(token, commands, cb)
+	if type(commands) ~= "table" or #commands == 0 then
+		cb({ ok = false, status = 0, err = { kind = "validation", status = 0, message = "syncCommands requires at least one command" } })
+		return
+	end
+	local encoded, err = noctalia.json.encode(commands)
+	if not encoded then
+		cb({ ok = false, status = 0, err = { kind = "validation", status = 0, message = tostring(err) } })
+		return
+	end
+	send(token, "POST", "/sync", "commands=" .. noctalia.string.urlEncode(encoded), "application/x-www-form-urlencoded", cb)
 end
 
 -- ── paginated read ──────────────────────────────────────────────

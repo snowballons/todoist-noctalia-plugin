@@ -1272,6 +1272,244 @@ local function opTaskMove(args, done)
 	end)
 end
 
+-- ── batch completion ───────────────────────────────────────────
+-- Todoist has no bulk REST endpoint, but one Sync request carries up to 100
+-- commands. Closing the same 100 tasks over REST would be 100 requests, so the
+-- batch path is both faster and cheaper against the write limit.
+local SYNC_MAX_COMMANDS = 100
+local uuidSeq = 0
+
+local function commandUuid(id)
+	uuidSeq = uuidSeq + 1
+	return string.format("%d-%d-%s", noctalia.nowMs(), uuidSeq, tostring(id))
+end
+
+-- cb({ ok = true, completed = { id }, failed = { { id, err } } }) or
+-- cb({ ok = false, err }) when the request itself failed.
+local function syncCloseBatch(token, ids, cb)
+	local commands, byUuid = {}, {}
+	for _, id in ipairs(ids) do
+		local uuid = commandUuid(id)
+		byUuid[uuid] = id
+		commands[#commands + 1] = { type = "item_close", uuid = uuid, args = { id = id } }
+	end
+	-- Retrying reuses the same uuids, so a lost response cannot advance a
+	-- recurring task twice.
+	retryTransient(function(c)
+		api.syncCommands(token, commands, c)
+	end, function(r)
+		if not r.ok then
+			cb({ ok = false, err = r.err })
+			return
+		end
+		local statuses = {}
+		if type(r.data) == "table" and type(r.data.sync_status) == "table" then
+			statuses = r.data.sync_status
+		end
+		local completed, failed = {}, {}
+		for _, cmd in ipairs(commands) do
+			local st = statuses[cmd.uuid]
+			-- Only the literal "ok" is a success. A command the server did not
+			-- answer for must not be reported as completed.
+			if st == "ok" then
+				completed[#completed + 1] = byUuid[cmd.uuid]
+			else
+				local message = "no sync status"
+				if type(st) == "table" then
+					message = tostring(st.error or st.error_tag or message)
+			end
+				failed[#failed + 1] = {
+					id = byUuid[cmd.uuid],
+					err = { kind = "server", status = 0, message = message },
+				}
+			end
+		end
+		cb({ ok = true, completed = completed, failed = failed })
+	end)
+end
+
+-- Used only when Sync itself refuses the request: the REST close is the proven
+-- path, just one task at a time.
+local function closeSequentially(token, ids, cb)
+	local completed, failed = {}, {}
+	local i = 0
+	local function step()
+		i = i + 1
+		if i > #ids then
+			cb({ ok = true, completed = completed, failed = failed })
+			return
+		end
+		local id = ids[i]
+		retryTransient(function(c)
+			api.closeTask(token, id, c)
+		end, function(r)
+			if r.ok then
+				completed[#completed + 1] = id
+			else
+				failed[#failed + 1] = { id = id, err = r.err }
+			end
+			step()
+		end)
+	end
+	step()
+end
+
+local function cleanIds(list)
+	local order, seen = {}, {}
+	if type(list) ~= "table" then
+		return order
+	end
+	for _, v in ipairs(list) do
+		local id = tostring(v)
+		if id ~= "" and not seen[id] then
+			seen[id] = true
+			order[#order + 1] = id
+		end
+	end
+	return order
+end
+
+local function opTasksCompleteMany(args, done)
+	local order = cleanIds(args and args.ids)
+	if #order == 0 then
+		done({ ok = false, err = { kind = "validation", status = 0, message = "ids" } })
+		return
+	end
+	local token = resolveToken()
+	if token == nil then
+		done({ ok = false, err = { kind = "config", status = 0, message = "missing token" } })
+		return
+	end
+
+	local completed, failed = {}, {}
+	local unknown, lastErr = false, nil
+
+	local function finish()
+		-- Only the confirmed successes leave the views; a batch whose outcome is
+		-- unknown stays visible so nothing silently disappears.
+		for _, id in ipairs(completed) do
+			removeWithDescendants(id)
+		end
+		refreshCounts()
+		publish()
+		persist()
+		done({
+			ok = #failed == 0 and not unknown,
+			unknown_outcome = unknown,
+			err = (unknown and lastErr) or (failed[1] and failed[1].err) or nil,
+			data = { completed = completed, failed = failed, count = #completed },
+		})
+	end
+
+	local function runChunk(from)
+		if from > #order then
+			finish()
+			return
+		end
+		local chunk = {}
+		local last = math.min(from + SYNC_MAX_COMMANDS - 1, #order)
+		for i = from, last do
+			chunk[#chunk + 1] = order[i]
+		end
+		syncCloseBatch(token, chunk, function(res)
+			if res.ok then
+				for _, id in ipairs(res.completed) do
+					completed[#completed + 1] = id
+				end
+				for _, f in ipairs(res.failed) do
+					failed[#failed + 1] = f
+				end
+				runChunk(last + 1)
+				return
+			end
+			local kind = res.err and res.err.kind
+			if kind == "auth" or kind == "rate_limit" then
+				-- The batch never ran: report a plain failure, not an unknown outcome.
+				for _, id in ipairs(chunk) do
+					failed[#failed + 1] = { id = id, err = res.err }
+				end
+				runChunk(last + 1)
+				return
+			end
+			if kind == "validation" or kind == "not_found" or kind == "forbidden" then
+				-- The Sync endpoint itself refused the request (not a per-task
+				-- error), so fall back rather than fail the whole selection.
+				closeSequentially(token, chunk, function(res2)
+					for _, id in ipairs(res2.completed) do
+						completed[#completed + 1] = id
+					end
+					for _, f in ipairs(res2.failed) do
+						failed[#failed + 1] = f
+					end
+					runChunk(last + 1)
+				end)
+				return
+			end
+			-- Transport gave up: the closes may or may not have landed, so the
+			-- honest answer is "unknown", not "failed".
+			unknown = true
+			lastErr = res.err
+			for _, id in ipairs(chunk) do
+				failed[#failed + 1] = { id = id, err = res.err }
+			end
+			runChunk(last + 1)
+		end)
+	end
+
+	runChunk(1)
+end
+
+-- Undo for a batch. REST reopen is idempotent, so this is one command from the
+-- panel and N sequential requests here, which keeps the retry semantics of the
+-- single-task path.
+local function opTasksReopenMany(args, done)
+	local order = cleanIds(args and args.ids)
+	if #order == 0 then
+		done({ ok = false, err = { kind = "validation", status = 0, message = "ids" } })
+		return
+	end
+	local token = resolveToken()
+	if token == nil then
+		done({ ok = false, err = { kind = "config", status = 0, message = "missing token" } })
+		return
+	end
+	local completed, failed = {}, {}
+	local i = 0
+	local function step()
+		i = i + 1
+		if i > #order then
+			for _, id in ipairs(completed) do
+				patchInViews(id, { checked = false })
+			end
+			refreshCounts()
+			publish()
+			persist()
+			done({
+				ok = #failed == 0,
+				err = failed[1] and failed[1].err or nil,
+				data = { completed = completed, failed = failed, count = #completed },
+			})
+			if #completed > 0 then
+				-- Reopened tasks may belong to a filter view they were dropped from.
+				enqueueInternal("tasks.refetch", {})
+			end
+			return
+		end
+		local id = order[i]
+		retryTransient(function(c)
+			api.reopenTask(token, id, c)
+		end, function(r)
+			if r.ok then
+				completed[#completed + 1] = id
+			else
+				failed[#failed + 1] = { id = id, err = r.err }
+			end
+			step()
+		end)
+	end
+	step()
+end
+
 local function handleOp(op, args, done)
 	if op == "ping" then
 		opPing(done)
@@ -1297,6 +1535,10 @@ local function handleOp(op, args, done)
 		opTaskReopen(args, done)
 	elseif op == "task.delete" then
 		opTaskDelete(args, done)
+	elseif op == "tasks.complete_many" then
+		opTasksCompleteMany(args, done)
+	elseif op == "tasks.reopen_many" then
+		opTasksReopenMany(args, done)
 	else
 		done({ ok = false, err = { kind = "validation", status = 0, message = "unknown op" } })
 	end

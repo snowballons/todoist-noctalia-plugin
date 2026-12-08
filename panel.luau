@@ -51,8 +51,14 @@ local searchPendingAt = nil
 -- user has UNDO_TTL_MS to reverse the action via task.reopen.
 -- Delete has no server-side restore, so undo is not offered for it.
 local UNDO_TTL_MS = 5000
-local undoTask = nil   -- full task object saved at complete time
-local undoExpiry = nil -- noctalia.nowMs() + UNDO_TTL_MS
+-- One shape for a single complete and for a batch: the ids to reopen, the title
+-- when there is only one of them, and the deadline.
+local undo = nil
+
+-- Multi-select mode. The set is panel-local and never published; `selectedCount`
+-- is kept alongside it so the footer does not recount on every render.
+local selected = {}
+local selectedCount = 0
 
 -- Edit form. Every keystroke lands in `edit`, so re-seeding an input (which
 -- needs a new key) never loses in-progress text.
@@ -69,6 +75,7 @@ local subtaskKey = 0
 -- Forward declaration: callbacks defined above render() below.
 local render
 local defaultsSummary
+local enterSelect, exitSelect, completeSelected
 
 local function view()
 	return snap.view or "today"
@@ -308,6 +315,14 @@ local function header()
 				enterSearch()
 			end
 		end,
+		selectMode = (mode == "select"),
+		onSelect = function()
+			if mode == "select" then
+				exitSelect()
+			else
+				enterSelect()
+			end
+		end,
 		onRefresh = function()
 			if client.send("tasks.refresh", {}) then
 				render()
@@ -359,19 +374,95 @@ end
 
 -- ── undo ────────────────────────────────────────────────────────
 local function clearUndo()
-	undoTask = nil
-	undoExpiry = nil
+	undo = nil
 	render()
 end
 
 local function undoComplete()
-	if undoTask == nil or client.busy() then
+	if undo == nil or client.busy() then
 		return
 	end
-	local t = undoTask
-	undoTask = nil
-	undoExpiry = nil
-	if client.send("task.reopen", { id = tostring(t.id) }) then
+	local batch = undo
+	undo = nil
+	local sent
+	if #batch.ids == 1 then
+		sent = client.send("task.reopen", { id = batch.ids[1] })
+	else
+		sent = client.send("tasks.reopen_many", { ids = batch.ids })
+	end
+	if sent then
+		render()
+	end
+end
+
+-- ── selection ───────────────────────────────────────────────────
+local function clearSelection()
+	selected = {}
+	selectedCount = 0
+end
+
+local function toggleSelected(id)
+	id = tostring(id)
+	if selected[id] then
+		selected[id] = nil
+		selectedCount = selectedCount - 1
+	else
+		selected[id] = true
+		selectedCount = selectedCount + 1
+	end
+	render()
+end
+
+enterSelect = function()
+	if client.busy() or mode ~= "list" or view() == "completed" then
+		return
+	end
+	mode = "select"
+	clearSelection()
+	actionId, actionHover = nil, nil
+	expandedDescId = nil
+	subtaskParentId = nil
+	render()
+end
+
+exitSelect = function()
+	if mode ~= "select" then
+		return
+	end
+	mode = "list"
+	clearSelection()
+	render()
+end
+
+-- Closing a parent closes its children, so a selected child of a selected
+-- parent is left out: the command would be redundant and, on a retry, could
+-- close a recurring task twice.
+local function selectedIds()
+	local byId = {}
+	for _, t in ipairs(snap.tasks or {}) do
+		byId[tostring(t.id)] = t
+	end
+	local ids = {}
+	for id in pairs(selected) do
+		local t = byId[id]
+		local pid = (t ~= nil and t.parent_id ~= nil) and tostring(t.parent_id) or nil
+		if pid == nil or not selected[pid] then
+			ids[#ids + 1] = id
+		end
+	end
+	table.sort(ids)
+	return ids
+end
+
+completeSelected = function()
+	if client.busy() or selectedCount == 0 then
+		return
+	end
+	local ids = selectedIds()
+	if #ids == 0 then
+		return
+	end
+	if client.send("tasks.complete_many", { ids = ids }) then
 		render()
 	end
 end
@@ -424,12 +515,10 @@ local function toggleTask(t)
 	-- Capture the task for undo before the row disappears (complete only;
 	-- delete has no server-side restore so undo is not offered for it).
 	if op == "task.complete" then
-		undoTask = t
-		undoExpiry = noctalia.nowMs() + UNDO_TTL_MS
+		undo = { ids = { id }, content = t.content, expiry = noctalia.nowMs() + UNDO_TTL_MS }
 	else
 		-- Reopening cancels any pending undo for this task.
-		undoTask = nil
-		undoExpiry = nil
+		undo = nil
 	end
 	-- Collapse the pair first: this destroys the pressed button (the same shape
 	-- as the delete confirmation) instead of flipping an `enabled` prop under
@@ -806,9 +895,67 @@ local function taskItem(t, depth, childCount, orphan)
 	return ui.column({ key = "ti" .. id, gap = 3 }, children)
 end
 
+-- A row in select mode. Deliberately stripped down to the checkbox and the
+-- text: offering edit/delete/link here would make a click ambiguous.
+local function selectRow(t, depth)
+	local id = tostring(t.id)
+	local on = selected[id] == true
+	local metaParts = {}
+	local pname = projectName(t.project_id)
+	if pname then
+		metaParts[#metaParts + 1] = pname
+	end
+	local due = dates.formatDue(t.due)
+	if due then
+		metaParts[#metaParts + 1] = due.text
+	end
+	if t.parent_id ~= nil then
+		metaParts[#metaParts + 1] = noctalia.tr("ui.panel.subtask")
+	end
+	local sectionItems = { ui.label({ text = t.content, maxLines = 2 }) }
+	if #metaParts > 0 then
+		sectionItems[#sectionItems + 1] = ui.label({
+			text = table.concat(metaParts, "  ·  "),
+			fontSize = 11,
+			color = MUTED,
+			maxLines = 1,
+		})
+	end
+	return ui.row({
+		key = "t" .. id,
+		gap = 6,
+		align = "center",
+		paddingV = 4,
+		paddingH = 6 + 16 * (depth or 0),
+		radius = 6,
+		border = on and ACTION_OPEN or nil,
+		borderWidth = on and 1 or nil,
+		onClick = function()
+			toggleSelected(id)
+		end,
+	}, {
+		ui.button({
+			key = "chk" .. id,
+			glyph = on and "circle-check" or "circle",
+			variant = on and "secondary" or "ghost",
+			controlSize = "sm",
+			onClick = function()
+				toggleSelected(id)
+			end,
+		}),
+		ui.column({ gap = 1, flexGrow = 1 }, sectionItems),
+	})
+end
+
 local function undoRow()
-	if undoTask == nil then
+	if undo == nil then
 		return nil
+	end
+	local text
+	if undo.content ~= nil then
+		text = noctalia.tr("ui.panel.undo.completed", { content = undo.content })
+	else
+		text = noctalia.tr("ui.panel.undo.completed_many", { count = #undo.ids })
 	end
 	return ui.row({
 		key = "undo-row",
@@ -820,7 +967,7 @@ local function undoRow()
 		fill = "surface_container/0.35",
 	}, {
 		ui.label({
-			text = noctalia.tr("ui.panel.undo.completed", { content = undoTask.content }),
+			text = text,
 			flexGrow = 1,
 			maxLines = 1,
 			fontSize = 12,
@@ -981,6 +1128,8 @@ local function taskList()
 			local kids = children[tostring(t.id)]
 			if confirmDeleteId ~= nil and tostring(t.id) == confirmDeleteId then
 				rows[#rows + 1] = confirmRow(t)
+			elseif mode == "select" then
+				rows[#rows + 1] = selectRow(t, depth)
 			else
 				rows[#rows + 1] = taskItem(t, depth, kids ~= nil and #kids or 0, orphan)
 			end
@@ -1592,6 +1741,45 @@ local function body()
 	return taskList()
 end
 
+local function selectBar()
+	local n = selectedCount
+	return ui.column({ key = "select-bar", gap = 6 }, {
+		ui.separator({}),
+		ui.row({ gap = 6, align = "center" }, {
+			ui.label({
+				text = noctalia.tr("ui.panel.select.count", { count = n }),
+				flexGrow = 1,
+				fontSize = 12,
+				color = n > 0 and nil or MUTED,
+				maxLines = 1,
+			}),
+			ui.button({
+				text = noctalia.tr("ui.panel.complete"),
+				variant = "primary",
+				controlSize = "sm",
+				enabled = n > 0 and not client.busy(),
+				onClick = completeSelected,
+			}),
+			ui.button({
+				text = noctalia.tr("ui.panel.select.clear"),
+				variant = "ghost",
+				controlSize = "sm",
+				enabled = n > 0 and not client.busy(),
+				onClick = function()
+					clearSelection()
+					render()
+				end,
+			}),
+			ui.button({
+				text = noctalia.tr("ui.panel.select.exit"),
+				variant = "ghost",
+				controlSize = "sm",
+				onClick = exitSelect,
+			}),
+		}),
+	})
+end
+
 local function footer()
 	-- Resolve the status/error banner (shared by all modes).
 	local banner = nil
@@ -1621,7 +1809,9 @@ local function footer()
 	-- Pinned quick-add lives in the footer so it is always visible and never
 	-- pushed away by a long list of tasks.
 	local items = {}
-	if snap.token_configured ~= false and mode == "list" and view() ~= "completed" then
+	if mode == "select" then
+		items[#items + 1] = selectBar()
+	elseif snap.token_configured ~= false and mode == "list" and view() ~= "completed" then
 		items[#items + 1] = quickAddBlock()
 	end
 
@@ -1756,14 +1946,60 @@ noctalia.state.watch("evt.panel", function(msg)
 			-- retry, so we never close or reopen a task twice.
 			setStatus("warn", noctalia.tr("err.unknown_outcome_refresh"))
 			-- Undo is no longer safe: we don't know whether the action landed.
-			undoTask = nil
-			undoExpiry = nil
+			undo = nil
 			client.send("tasks.refresh", {})
 		else
 			setStatus("err", errText(msg.err))
 			-- Complete failed: the task was never removed, so undo is moot.
-			undoTask = nil
-			undoExpiry = nil
+			undo = nil
+		end
+		render()
+	elseif op == "tasks.complete_many" then
+		if msg.ok then
+			local completed = (type(msg.data) == "table" and msg.data.completed) or {}
+			if #completed > 0 then
+				undo = { ids = completed, expiry = noctalia.nowMs() + UNDO_TTL_MS }
+			end
+			snap.error = nil
+			statusKind, statusText = nil, nil
+			clearSelection()
+			mode = "list"
+			render()
+		elseif msg.unknown_outcome then
+			setStatus("warn", noctalia.tr("err.unknown_outcome_refresh"))
+			undo = nil
+			clearSelection()
+			mode = "list"
+			client.send("tasks.refresh", {})
+			render()
+		else
+			local doneIds = (type(msg.data) == "table" and msg.data.completed) or {}
+			local failed = (type(msg.data) == "table" and msg.data.failed) or {}
+			if #doneIds > 0 then
+				undo = { ids = doneIds, expiry = noctalia.nowMs() + UNDO_TTL_MS }
+			end
+			if #failed > 0 then
+				-- Keep the failures selected so a retry is one click away.
+				selected = {}
+				for _, f in ipairs(failed) do
+					if f.id ~= nil then
+						selected[tostring(f.id)] = true
+					end
+				end
+				selectedCount = #failed
+				setStatus("err", noctalia.tr("ui.panel.select.partial", { done = #doneIds, failed = #failed }))
+			else
+				setStatus("err", errText(msg.err))
+				clearSelection()
+			end
+			render()
+		end
+	elseif op == "tasks.reopen_many" then
+		if msg.ok then
+			snap.error = nil
+			statusKind, statusText = nil, nil
+		else
+			setStatus("err", errText(msg.err))
 		end
 		render()
 	elseif op == "task.update" or op == "task.move" then
@@ -1871,8 +2107,8 @@ function onClose()
 	actionId, actionHover = nil, nil
 	expandedDescId = nil
 	subtaskParentId = nil
-	undoTask = nil
-	undoExpiry = nil
+	undo = nil
+	clearSelection()
 
 	-- Maintain session state across dismissals (Issue #2)
 	noctalia.state.set("panel_session", {
@@ -1893,7 +2129,7 @@ function update()
 		render()
 	end
 	-- Auto-expire the undo toast when the window has passed.
-	if undoExpiry ~= nil and noctalia.nowMs() > undoExpiry then
+	if undo ~= nil and noctalia.nowMs() > undo.expiry then
 		clearUndo()
 	end
 

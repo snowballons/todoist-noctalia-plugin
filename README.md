@@ -87,6 +87,12 @@ and draft input text across closes.
   button says so (`Complete (+N)`) and the children leave the view with it.
 - **Completing** a task removes it from the current view and shows a 5-second
   **Undo** toast. Click Undo to reopen it immediately.
+- **Select mode** — the circle-check button in the header switches the list into a
+  checkbox list. Pick any number of tasks and press **Complete** once: the panel sends
+  a single Sync request (up to 100 tasks) instead of one request per task, then offers
+  a batch **Undo**. A selected child of a selected parent is left out, because closing
+  the parent already closes it. Partial failures keep the failed rows selected and say
+  how many succeeded.
 - **Edit form** — the pencil opens a form with title, description, priority, due
   date, project, section, and labels. **Save** sends only the changed fields.
   Use **Move** when the project or section changes (the API requires a separate
@@ -155,7 +161,10 @@ reopen, delete) are retried up to `max_retries` times on network errors, server
 errors, or 429 rate-limit responses (429 uses a 10-second backoff). Create
 (Quick Add) is never retried — a retried POST would duplicate the task. When a
 write's response is lost, one `GET /tasks/{id}` settles the outcome instead of
-replaying the write.
+replaying the write. Batch completion goes through the Sync endpoint, where each
+command carries a client uuid; a retried batch reuses those uuids, so a lost
+response cannot close a recurring task twice. If Sync refuses the request itself,
+the batch degrades to sequential REST closes rather than failing.
 
 **Processes** — `chmod` runs when the service starts and after a cache write.
 `xdg-open` runs when you choose **Open in Todoist**; if it is missing, the link

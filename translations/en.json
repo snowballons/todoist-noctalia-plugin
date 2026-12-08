@@ -182,6 +182,13 @@
         "server": "all tasks",
         "tooltip": "Search tasks"
       },
+      "select": {
+        "clear": "Clear",
+        "count": "{count} selected",
+        "exit": "Done",
+        "partial": "{done} completed, {failed} failed",
+        "tooltip": "Select tasks"
+      },
       "settings": "Settings",
       "status": {
         "fail": "Last check failed: {kind}",
@@ -199,7 +206,8 @@
       "title": "Todoist",
       "undo": {
         "action": "Undo",
-        "completed": "Completed: {content}"
+        "completed": "Completed: {content}",
+        "completed_many": "Completed {count} tasks"
       },
       "updated": "Updated {time}"
     }
