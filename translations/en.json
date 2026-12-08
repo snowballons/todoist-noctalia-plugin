@@ -172,6 +172,16 @@
       },
       "refresh": "Refresh",
       "reopen": "Reopen",
+      "search": {
+        "clear": "Close search",
+        "empty": "No matching tasks.",
+        "hint": "Results come from the tasks already loaded; a remote search runs after a short pause.",
+        "local": "loaded tasks",
+        "placeholder": "Search tasks...",
+        "results": "{count} results · {source}",
+        "server": "all tasks",
+        "tooltip": "Search tasks"
+      },
       "settings": "Settings",
       "status": {
         "fail": "Last check failed: {kind}",

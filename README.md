@@ -154,10 +154,17 @@ replaying the write.
 `xdg-open` runs when you choose **Open in Todoist**; if it is missing, the link
 is copied instead.
 
+**Search** — the magnifier in the panel header searches as you type. Matches
+come first from the tasks already loaded, so the list responds immediately and
+works offline; after a short pause the same words are sent to Todoist's
+`search:` filter and the results are merged in (marked "all tasks" instead of
+"loaded tasks"). Filter-syntax characters in your query are escaped, so a
+typed `&` or `#` is searched literally.
+
 **Known limits** — Quick Add returns no task id, so the plugin refreshes its
 views after adding instead of inserting the task locally. There is no
 background sync; data is as fresh as the last open or manual refresh. The bar
-widget is a plain glyph and shows no count. There is no in-panel search; use
-the launcher to find a task. Labels are editable but not shown on task rows.
-Sections are assignable but project views are not grouped by them. The UI is
-English only.
+widget is a plain glyph and shows no count. Remote search is one request per
+pause in typing, not a live index. Labels are editable but not shown on task
+rows. Sections are assignable but project views are not grouped by them. The
+UI is English only.

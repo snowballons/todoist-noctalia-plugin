@@ -345,6 +345,30 @@ function M.createTask(token, fields, cb)
 	M.request(token, "POST", "/tasks", body, cb)
 end
 
+-- ── search ─────────────────────────────────────────────────────
+-- Characters the filter parser reads as operators. Escaping them with a
+-- backslash is what the filter docs prescribe for literal `#`/`&` in names and
+-- what Todoist's own SDK does for search terms, so user text cannot change the
+-- meaning of the query.
+function M.escapeFilterTerm(term)
+	term = tostring(term or "")
+	term = noctalia.string.trim((term:gsub("%s+", " ")))
+	term = term:gsub("\\", "\\\\")
+	term = term:gsub("([&|!(),*%%#@])", "\\%1")
+	return term
+end
+
+-- Full-text search over task content and descriptions. `search: a b` matches
+-- tasks containing all of the words, in any order (no quoting needed).
+function M.searchTasks(token, query, cb)
+	local term = M.escapeFilterTerm(query)
+	if term == "" then
+		cb(invalid("searchTasks requires a query"))
+		return
+	end
+	getAll(token, "/tasks/filter", { query = "search: " .. term }, cb)
+end
+
 function M.getTask(token, id, cb)
 	M.request(token, "GET", "/tasks/" .. tostring(id), nil, cb)
 end

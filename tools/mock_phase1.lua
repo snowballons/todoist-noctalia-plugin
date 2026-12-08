@@ -340,6 +340,30 @@ function route(req)
 		if q == "priority:4" then
 			return resp(200, { results = { T_OVERDUE } })
 		end
+		-- search: <term> matches tasks containing every word, in any order, and
+		-- honours the backslash escapes the client adds.
+		local term = q:match("^search:%s*(.*)$")
+		if term ~= nil then
+			local words = {}
+			for w in term:gmatch("%S+") do
+				words[#words + 1] = (w:gsub("\\(.)", "%1")):lower()
+			end
+			local out = {}
+			for _, t in pairs(MUT.tasks) do
+				local hay = tostring(t.content or ""):lower()
+				local hit = true
+				for _, w in ipairs(words) do
+					if hay:find(w, 1, true) == nil then
+						hit = false
+						break
+					end
+				end
+				if hit then
+					out[#out + 1] = t
+				end
+			end
+			return resp(200, { results = out })
+		end
 		return resp(200, { results = {} })
 	end
 
@@ -2064,6 +2088,56 @@ end) == 1)
 check("create stays an unknown outcome", ev ~= nil and ev.seq == 406 and ev.ok == false and ev.unknown_outcome == true, ev and ev.err and ev.err.kind)
 fault.quick = false
 
+-- ── T19: search (Issue 1) ─────────────────────────────────────
+print("\n== T19 search ==")
+env = { TODOIST_API_TOKEN = "valid-token" }
+cfg.token = ""
+cfg.token_file = ""
+cfg.max_retries = 1
+local api19 = require("./lib/api.luau")
+check("escape: operators are backslash-escaped", api19.escapeFilterTerm("a&b (c)") == "a\\&b \\(c\\)", api19.escapeFilterTerm("a&b (c)"))
+check("escape: whitespace collapsed and trimmed", api19.escapeFilterTerm("  pay   rent ") == "pay rent", api19.escapeFilterTerm("  pay   rent "))
+check("escape: blank becomes empty", api19.escapeFilterTerm("   ") == "", api19.escapeFilterTerm("   "))
+
+T_OVERDUE.content = "Pay rent"
+MUT.tasks.t1, MUT.tasks.t2, MUT.tasks.t3 = T_OVERDUE, T_TODAY, T_INBOX
+
+calls = {}
+local sr = invoke(api19.searchTasks, "tok", "pay rent")
+check("searchTasks ok", sr and sr.ok == true, sr and sr.err and sr.err.kind)
+check("searchTasks uses the filter endpoint", calls[1] ~= nil and calls[1].url:find("/tasks/filter", 1, true) ~= nil, calls[1] and calls[1].url)
+check("searchTasks sends search: <term>", calls[1] ~= nil and calls[1].url:find("search%%3A%%20pay%%20rent") ~= nil, calls[1] and calls[1].url)
+check("searchTasks returns matches", sr and #sr.items == 1 and sr.items[1].id == "t1", sr and #sr.items)
+
+calls = {}
+local srEmpty = invoke(api19.searchTasks, "tok", "   ")
+check("empty search is validation", srEmpty and srEmpty.ok == false and srEmpty.err.kind == "validation", srEmpty and srEmpty.err and srEmpty.err.kind)
+check("empty search sends no HTTP", #calls == 0, #calls)
+
+loadService()
+update()
+
+calls = {}
+fire("cmd.panel", { seq = 501, op = "tasks.search", args = { query = "  pay  " } })
+local ev19 = getState("evt.panel")
+local s19 = getState("todoist")
+check("search reply ok", ev19 ~= nil and ev19.seq == 501 and ev19.ok == true, ev19 and ev19.err and ev19.err.kind)
+check("search publishes snapshot.search", type(s19.search) == "table" and s19.search.query == "pay", s19.search and s19.search.query)
+check("search result carries the task", s19.search ~= nil and s19.search.count == 1 and s19.search.tasks[1].id == "t1", s19.search and s19.search.count)
+check("search is not stored as a cached view", s19.views.search == nil)
+check("one filter request per search", filterCalls("search%3A%20pay") == 1, filterCalls("search%3A%20pay"))
+
+calls = {}
+fire("cmd.panel", { seq = 502, op = "tasks.search", args = { query = "   " } })
+check("blank query clears the search", getState("todoist").search == nil)
+check("blank query replies ok", getState("evt.panel").ok == true)
+check("blank query sends no HTTP", #calls == 0, #calls)
+
+fire("cmd.panel", { seq = 503, op = "tasks.search", args = { query = "pay" } })
+fire("cmd.panel", { seq = 504, op = "task.complete", args = { id = "t1" } })
+check("completing a task drops it from the search results", getState("todoist").search ~= nil and getState("todoist").search.count == 0, getState("todoist").search and getState("todoist").search.count)
+T_OVERDUE.checked = false
+
 -- ── T18: onboarding & help view (Issue #8 & Help) ────────────
 print("\n== T18 onboarding & help view ==")
 -- 1. Onboarding when token is not configured
@@ -2109,6 +2183,64 @@ check("back returns to list view", not hasLabelText("ui.panel.help_view.title"))
 -- 3. Quick add button shortcut tooltip
 local plusBtn = findButton(function(p) return p.glyph == "plus" end)
 check("add button has shortcut tooltip", plusBtn ~= nil and plusBtn.props.tooltip == "ui.panel.quick.add_tooltip")
+
+-- ── T20: panel search mode ────────────────────────────────────
+print("\n== T20 panel search ==")
+state_store["open_task"] = nil
+state_store["cmd.panel"] = nil
+local t20 = { id = "t3", content = "Read article", p = 4, url = "u" }
+state_store["todoist"] = {
+	schema = 1,
+	token_configured = true,
+	view = "inbox",
+	tasks = { t20 },
+	views = { inbox = { tasks = { t20 }, count = 1 } },
+	projects = {},
+	counts = {},
+	defaults = {},
+	fetched_at = 0,
+}
+assert(loadfile(PLUGIN_DIR .. "panel.luau"))()
+onOpen({})
+settlePanel()
+local searchBtn = findButton(function(p)
+	return p.glyph == "search"
+end)
+check("header exposes a search button", searchBtn ~= nil)
+if searchBtn then
+	searchBtn.props.onClick()
+end
+local searchInput = findInput(function(p)
+	return p.placeholder == "ui.panel.search.placeholder"
+end)
+check("search mode renders an input", searchInput ~= nil)
+state_store["cmd.panel"] = nil
+if searchInput then
+	searchInput.props.onChange("read")
+end
+check("local results render without a request", rowOf("t3") ~= nil and getState("cmd.panel") == nil, getState("cmd.panel") and getState("cmd.panel").op)
+check("the results line is shown", hasLabelText("ui.panel.search.results"))
+clock = clock + 500
+update()
+local scmd = getState("cmd.panel")
+check("the debounced search is sent after the pause", scmd ~= nil and scmd.op == "tasks.search" and scmd.args and scmd.args.query == "read", scmd and scmd.op)
+settlePanel()
+clock = clock + 500
+state_store["cmd.panel"] = nil
+update()
+check("one search request per pause", getState("cmd.panel") == nil, getState("cmd.panel") and getState("cmd.panel").op)
+
+-- closing search restores the list and hides the input
+local closeSearch = findButton(function(p)
+	return p.tooltip == "ui.panel.search.clear"
+end)
+check("search offers a close button", closeSearch ~= nil)
+if closeSearch then
+	closeSearch.props.onClick()
+end
+check("closing search returns to the list", findInput(function(p)
+	return p.placeholder == "ui.panel.search.placeholder"
+end) == nil and rowOf("t3") ~= nil)
 
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

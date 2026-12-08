@@ -37,6 +37,16 @@ local quickDesc = ""
 local showQuickDesc = nil
 local quickKey = 0
 
+-- Search. Local matching runs on every keystroke against the cached views;
+-- the server query is debounced because the client allows one command in
+-- flight. `searchSent` is the query whose answer we already hold or await.
+local SEARCH_DEBOUNCE_MS = 400
+local SEARCH_LOCAL_MAX = 50
+local searchText = ""
+local searchKey = 0
+local searchSent = nil
+local searchPendingAt = nil
+
 -- Undo state for task.complete. Captured before the row is removed so the
 -- user has UNDO_TTL_MS to reverse the action via task.reopen.
 -- Delete has no server-side restore, so undo is not offered for it.
@@ -104,6 +114,112 @@ local function errText(err)
 	return s
 end
 
+-- ── search ─────────────────────────────────────────────────────
+local function searchQuery()
+	return noctalia.string.trim(((searchText or ""):gsub("%s+", " ")))
+end
+
+-- Every task the service has cached, de-duplicated across views.
+local function searchCandidates()
+	local seen, out = {}, {}
+	for key, v in pairs(snap.views or {}) do
+		if key ~= "search" and type(v) == "table" then
+			for _, t in ipairs(v.tasks or {}) do
+				if not seen[t.id] then
+					seen[t.id] = true
+					out[#out + 1] = t
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function localMatches(query)
+	if query == "" then
+		return {}
+	end
+	local scored = {}
+	for _, t in ipairs(searchCandidates()) do
+		local score = noctalia.fuzzyScore(query, t.content or "")
+		if score ~= nil then
+			scored[#scored + 1] = { t = t, score = score }
+		end
+	end
+	table.sort(scored, function(a, b)
+		return a.score > b.score
+	end)
+	local out = {}
+	for i = 1, math.min(#scored, SEARCH_LOCAL_MAX) do
+		out[i] = scored[i].t
+	end
+	return out
+end
+
+-- Server results for the current query first, then any local match the server
+-- did not return (it searches all projects, the cache only what was opened).
+local function searchResults(query)
+	local out, seen = {}, {}
+	local remote = snap.search
+	local haveRemote = type(remote) == "table" and remote.query == query and type(remote.tasks) == "table"
+	if haveRemote then
+		for _, t in ipairs(remote.tasks) do
+			if not seen[t.id] then
+				seen[t.id] = true
+				out[#out + 1] = t
+			end
+		end
+	end
+	for _, t in ipairs(localMatches(query)) do
+		if not seen[t.id] then
+			seen[t.id] = true
+			out[#out + 1] = t
+		end
+	end
+	return out, haveRemote
+end
+
+local function enterSearch()
+	if client.busy() or mode == "search" then
+		return
+	end
+	mode = "search"
+	searchText = ""
+	searchSent = nil
+	searchPendingAt = nil
+	searchKey = searchKey + 1
+	actionId, actionHover = nil, nil
+	expandedDescId = nil
+	confirmDeleteId = nil
+	-- 250 ms ticks give the debounce a clock without a timer API.
+	noctalia.setUpdateInterval(250)
+	render()
+end
+
+local function exitSearch()
+	if mode ~= "search" then
+		return
+	end
+	mode = "list"
+	searchText = ""
+	searchSent = nil
+	searchPendingAt = nil
+	noctalia.setUpdateInterval(1000)
+	render()
+end
+
+local function sendSearch()
+	local query = searchQuery()
+	if query == "" or client.busy() then
+		return
+	end
+	if client.send("tasks.search", { query = query }) then
+		searchSent = query
+		searchPendingAt = nil
+		render()
+	end
+end
+
 -- ── actions ─────────────────────────────────────────────────────
 local function openUrl(url)
 	if type(url) ~= "string" or url == "" then
@@ -118,6 +234,12 @@ local function openUrl(url)
 end
 
 local function goView(key)
+	if mode == "search" then
+		searchText = ""
+		searchSent = nil
+		searchPendingAt = nil
+		noctalia.setUpdateInterval(1000)
+	end
 	mode = "list"
 	highlightId = nil
 	actionId, actionHover = nil, nil
@@ -128,6 +250,12 @@ local function goView(key)
 end
 
 local function openProject(id)
+	if mode == "search" then
+		searchText = ""
+		searchSent = nil
+		searchPendingAt = nil
+		noctalia.setUpdateInterval(1000)
+	end
 	mode = "list"
 	highlightId = nil
 	actionId, actionHover = nil, nil
@@ -166,6 +294,13 @@ local function header()
 	return uiNav.header({
 		busy = client.busy(),
 		mode = mode,
+		onSearch = function()
+			if mode == "search" then
+				exitSearch()
+			else
+				enterSearch()
+			end
+		end,
 		onRefresh = function()
 			if client.send("tasks.refresh", {}) then
 				render()
@@ -1221,6 +1356,59 @@ local function helpView()
 	return uiHelp.view()
 end
 
+local function searchView()
+	local query = searchQuery()
+	local list, haveRemote = searchResults(query)
+
+	local inputRow = ui.row({ gap = 6, align = "center" }, {
+		ui.input({
+			key = "search" .. tostring(searchKey),
+			value = "",
+			placeholder = noctalia.tr("ui.panel.search.placeholder"),
+			flexGrow = 1,
+			controlSize = "md",
+			focus = true,
+			onChange = function(text)
+				searchText = text or ""
+				searchPendingAt = noctalia.nowMs()
+				-- Same key, so the input keeps its buffer, caret, and focus.
+				render()
+			end,
+			onSubmit = sendSearch,
+		}),
+		ui.button({
+			glyph = "x",
+			variant = "ghost",
+			controlSize = "md",
+			tooltip = noctalia.tr("ui.panel.search.clear"),
+			onClick = exitSearch,
+		}),
+	})
+
+	local meta
+	if query == "" then
+		meta = noctalia.tr("ui.panel.search.hint")
+	elseif #list == 0 then
+		meta = noctalia.tr("ui.panel.search.empty")
+	else
+		meta = noctalia.tr("ui.panel.search.results", {
+			count = #list,
+			source = noctalia.tr(haveRemote and "ui.panel.search.server" or "ui.panel.search.local"),
+		})
+	end
+
+	local rows = {}
+	for _, t in ipairs(list) do
+		rows[#rows + 1] = taskItem(t)
+	end
+
+	return ui.column({ gap = 8, flexGrow = 1 }, {
+		inputRow,
+		ui.label({ text = meta, fontSize = 11, color = MUTED, maxLines = 2 }),
+		ui.scroll({ flexGrow = 1, fill = true }, rows),
+	})
+end
+
 local function body()
 	if mode == "help" then
 		return helpView()
@@ -1233,6 +1421,9 @@ local function body()
 	end
 	if mode == "projects" then
 		return projectList()
+	end
+	if mode == "search" then
+		return searchView()
 	end
 	if mode == "list" and view() == "completed" then
 		return completedList()
@@ -1447,6 +1638,12 @@ noctalia.state.watch("evt.panel", function(msg)
 			setStatus("warn", errText(msg.err))
 		end
 		render()
+	elseif op == "tasks.search" then
+		if not msg.ok then
+			setStatus("err", errText(msg.err))
+		else
+			render()
+		end
 	elseif op == "tasks.fetch" or op == "tasks.refresh" then
 		if msg.ok then
 			snap.error = nil
@@ -1502,6 +1699,13 @@ end
 function onClose()
 	open = false
 	client.abandon()
+	if mode == "search" then
+		mode = "list"
+		searchText = ""
+		searchSent = nil
+		searchPendingAt = nil
+		noctalia.setUpdateInterval(1000)
+	end
 	highlightId = nil
 	actionId, actionHover = nil, nil
 	expandedDescId = nil
@@ -1529,5 +1733,18 @@ function update()
 	-- Auto-expire the undo toast when the window has passed.
 	if undoExpiry ~= nil and noctalia.nowMs() > undoExpiry then
 		clearUndo()
+	end
+
+	-- Debounced server search: one request per pause in typing, never while a
+	-- command is already in flight.
+	if mode == "search" then
+		local query = searchQuery()
+		if query == "" then
+			searchSent = nil
+			searchPendingAt = nil
+		elseif searchPendingAt ~= nil and query ~= searchSent
+			and (noctalia.nowMs() - searchPendingAt) >= SEARCH_DEBOUNCE_MS then
+			sendSearch()
+		end
 	end
 end

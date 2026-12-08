@@ -17,6 +17,9 @@ local RETRY_DELAY_MS = 2000
 local RATE_LIMIT_DELAY_MS = 10000 -- 429: no Retry-After header accessible, use fixed backoff
 local VIEW_TTL_MS = 60 * 1000
 local PROJECTS_TTL_MS = 5 * 60 * 1000
+-- Longest search term forwarded to the API. The filter query itself is capped
+-- at 1024 characters; anything near this is already past useful.
+local SEARCH_MAX_QUERY = 120
 
 noctalia.setUpdateInterval(1000)
 
@@ -118,6 +121,7 @@ local snapshot = {
 	defaults = {},
 	labels = {},
 	labels_at = nil,
+	search = nil, -- { query, tasks, count, fetched_at } — latest server search
 	sections = {}, -- project_id -> { { id, name, child_order } }
 	sections_at = {}, -- project_id -> stamp
 	error = nil,
@@ -672,6 +676,22 @@ local function dropFromForeignProjectViews(id, pid)
 	end
 end
 
+-- A completed or deleted task must also leave the search results, which live
+-- outside snapshot.views (they are not persisted, so they are not in the
+-- removeFromViews sweep).
+local function dropFromSearch(id)
+	local s = snapshot.search
+	if type(s) ~= "table" or type(s.tasks) ~= "table" then
+		return
+	end
+	for i = #s.tasks, 1, -1 do
+		if s.tasks[i].id == id then
+			table.remove(s.tasks, i)
+		end
+	end
+	s.count = #s.tasks
+end
+
 local function patchInViews(id, patch)
 	local any = false
 	for _, v in pairs(snapshot.views) do
@@ -723,6 +743,56 @@ local function opPing(done)
 	end)
 end
 
+-- Server-side search. The panel debounces before calling this, so one pause
+-- costs one request. Results are kept in snapshot.search rather than in
+-- snapshot.views: the search text must not end up in the on-disk task cache,
+-- and the published snapshot must not grow by a view per query.
+local function opTasksSearch(args, done)
+	local raw = args and args.query
+	if type(raw) ~= "string" then
+		done({ ok = false, err = { kind = "validation", status = 0, message = "query" } })
+		return
+	end
+	local query = noctalia.string.trim((raw:gsub("%s+", " ")))
+	if query == "" then
+		snapshot.search = nil
+		publish()
+		done({ ok = true, data = { query = "", count = 0 } })
+		return
+	end
+	if #query > SEARCH_MAX_QUERY then
+		query = query:sub(1, SEARCH_MAX_QUERY)
+	end
+	local token = resolveToken()
+	if token == nil then
+		done({ ok = false, err = { kind = "config", status = 0, message = "missing token" } })
+		return
+	end
+	retryTransient(function(c)
+		api.searchTasks(token, query, c)
+	end, function(r)
+		if not r.ok then
+			done({ ok = false, err = r.err })
+			return
+		end
+		local items = {}
+		for _, t in ipairs(r.items or {}) do
+			if t.is_deleted ~= true then
+				items[#items + 1] = normTask(t)
+			end
+		end
+		sortTasks(items)
+		snapshot.search = {
+			query = query,
+			tasks = items,
+			count = #items,
+			fetched_at = noctalia.nowMs(),
+		}
+		publish()
+		done({ ok = true, data = { query = query, count = #items } })
+	end)
+end
+
 local function opTaskCreate(args, done)
 	local text = noctalia.string.trim(tostring((args and args.text) or ""))
 	if text == "" then
@@ -763,6 +833,7 @@ local function opTaskComplete(args, done)
 	end
 	local function applied(reconciled)
 		removeFromViews(id)
+		dropFromSearch(id)
 		refreshCounts()
 		publish()
 		persist()
@@ -857,6 +928,7 @@ local function opTaskDelete(args, done)
 	end
 	local function applied(reconciled)
 		removeFromViews(id)
+		dropFromSearch(id)
 		refreshCounts()
 		publish()
 		persist()
@@ -1145,6 +1217,8 @@ local function handleOp(op, args, done)
 		fetchOne((args and args.view) or "today", args and args.project_id, args and args.force, done)
 	elseif op == "tasks.refetch" then
 		refetchActive(done)
+	elseif op == "tasks.search" then
+		opTasksSearch(args, done)
 	elseif op == "meta.load" then
 		opMetaLoad(args, done)
 	elseif op == "task.create" then
