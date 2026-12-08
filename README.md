@@ -77,7 +77,14 @@ and draft input text across closes.
 - **Task rows** — each row shows a priority flag, a circle checkbox (click to expand
   Complete / Reopen action pair), title, `project · due`, inline description expander
   (with full word wrapping for multiline notes), and quick actions:
-  **Open in Todoist**, **copy link**, **edit** (pencil), **delete** (trash).
+  **add sub-task**, **Open in Todoist**, **copy link**, **edit** (pencil), **delete** (trash).
+- **Sub-tasks** — Todoist returns children in the same list as their parent, so the
+  panel rebuilds the tree: children are indented under their parent, ordered by their
+  own sort order, and a child whose parent is not in the current view (an overdue child,
+  say) is labelled **Sub-task** so it cannot be mistaken for a top-level task. The
+  add-sub-task button on a row opens an inline input that creates the child in the
+  parent's project. Completing a parent also completes its children server-side; the
+  button says so (`Complete (+N)`) and the children leave the view with it.
 - **Completing** a task removes it from the current view and shows a 5-second
   **Undo** toast. Click Undo to reopen it immediately.
 - **Edit form** — the pencil opens a form with title, description, priority, due

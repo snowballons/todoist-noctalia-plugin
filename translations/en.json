@@ -188,7 +188,10 @@
         "ok": "Connected.",
         "unknown": "Not checked yet."
       },
+      "complete_subtasks": "Complete (+{count})",
       "subtask": "Sub-task",
+      "subtask_add": "Add sub-task",
+      "subtask_placeholder": "Sub-task title...",
       "tasks": {
         "completed_empty": "No completed tasks in the last 7 days.",
         "empty": "Nothing here."

@@ -255,6 +255,13 @@ local T_OVERDUE = { id = "t1", content = "Pay rent", project_id = "p-home", prio
 local T_TODAY = { id = "t2", content = "Write report", project_id = "p-work", priority = 2, due = DUE, labels = {}, checked = false }
 local T_INBOX = { id = "t3", content = "Read article", project_id = "p-inbox", priority = 1, labels = {}, checked = false }
 
+-- Sub-task fixtures. The API returns children in the same flat list as their
+-- parent, so the client has to rebuild the hierarchy.
+local KID_PARENT = { id = "kid-parent", content = "Move house", project_id = "p-kids", priority = 2, labels = {}, checked = false }
+local KID_ONE = { id = "kid-1", content = "Pack kitchen", project_id = "p-kids", parent_id = "kid-parent", child_order = 1, priority = 1, labels = {}, checked = false }
+local KID_TWO = { id = "kid-2", content = "Book van", project_id = "p-kids", parent_id = "kid-parent", child_order = 2, priority = 1, labels = {}, checked = false }
+local KID_STRAY = { id = "kid-stray", content = "Orphan child", project_id = "p-kids", parent_id = "kid-missing", priority = 1, labels = {}, checked = false }
+
 -- Mutable store backing the Phase 2 (M1) mutation routes below.
 local MUT = {
 	tasks = {
@@ -267,6 +274,12 @@ local MUT = {
 	},
 	next_id = 0,
 }
+
+-- The sub-task fixtures must be reachable by the mutation routes too.
+MUT.tasks["kid-parent"] = KID_PARENT
+MUT.tasks["kid-1"] = KID_ONE
+MUT.tasks["kid-2"] = KID_TWO
+MUT.tasks["kid-stray"] = KID_STRAY
 
 -- Sections belong to one project; the API filters by project_id.
 local SECTIONS = {
@@ -371,6 +384,11 @@ function route(req)
 		if params.project_id == "p-inbox" then
 			return resp(200, { results = { T_INBOX } })
 		end
+		-- A project that only exists for the sub-task tests: one parent, two
+		-- ordered children, and one child whose parent is not in the list.
+		if params.project_id == "p-kids" then
+			return resp(200, { results = { KID_PARENT, KID_ONE, KID_TWO, KID_STRAY } })
+		end
 		return resp(200, { results = {} })
 	end
 
@@ -413,7 +431,15 @@ function route(req)
 
 	if method == "POST" and path == "/tasks" then
 		MUT.next_id = MUT.next_id + 1
-		local t = { id = "new-" .. tostring(MUT.next_id), content = "created", priority = 1, labels = {} }
+		local fields = reqBody(req) or {}
+		local t = {
+			id = "new-" .. tostring(MUT.next_id),
+			content = fields.content or "created",
+			project_id = fields.project_id,
+			parent_id = fields.parent_id,
+			priority = 1,
+			labels = {},
+		}
 		MUT.tasks[t.id] = t
 		return resp(200, t)
 	end
@@ -2241,6 +2267,139 @@ end
 check("closing search returns to the list", findInput(function(p)
 	return p.placeholder == "ui.panel.search.placeholder"
 end) == nil and rowOf("t3") ~= nil)
+
+-- ── T21: sub-tasks (Issue 4) ──────────────────────────────────
+print("\n== T21 sub-tasks ==")
+env = { TODOIST_API_TOKEN = "valid-token" }
+cfg.token = ""
+cfg.token_file = ""
+cfg.max_retries = 1
+calls = {}
+local api21 = require("./lib/api.luau")
+local made = invoke(api21.createTask, "tok", { content = "child", parent_id = "p1", project_id = "p-home" })
+check("createTask accepts parent_id", made and made.ok == true, made and made.err and made.err.kind)
+check("createTask sends parent_id", calls[1] ~= nil and calls[1].body:find("parent_id=p1", 1, true) ~= nil, calls[1] and calls[1].body)
+check("createTask sends project_id alongside it", calls[1] ~= nil and calls[1].body:find("project_id=p-home", 1, true) ~= nil, calls[1] and calls[1].body)
+
+loadService()
+update()
+calls = {}
+fire("cmd.panel", { seq = 601, op = "task.create", args = { text = "Buy milk", parent_id = "t1", project_id = "p-home" } })
+local ev21 = getState("evt.panel")
+check("sub-task create replies ok", ev21 ~= nil and ev21.seq == 601 and ev21.ok == true, ev21 and ev21.err and ev21.err.kind)
+check("sub-task create POSTs /tasks", countCalls(function(c)
+	return c.method == "POST" and c.url:find("/api/v1/tasks", 1, true) ~= nil and c.url:find("/tasks/quick", 1, true) == nil
+end) == 1)
+check("sub-task create carries parent_id", calls[1] ~= nil and calls[1].body:find("parent_id=t1", 1, true) ~= nil, calls[1] and calls[1].body)
+check("sub-task create skips Quick Add", countCalls(function(c)
+	return c.method == "POST" and c.url:find("/tasks/quick", 1, true) ~= nil
+end) == 0)
+
+calls = {}
+fire("cmd.panel", { seq = 602, op = "task.create", args = { text = "Plain task" } })
+check("plain create still uses Quick Add", countCalls(function(c)
+	return c.method == "POST" and c.url:find("/tasks/quick", 1, true) ~= nil
+end) == 1)
+check("plain create sends no structured fields", calls[1] ~= nil and calls[1].body == "QADD:Plain task", calls[1] and calls[1].body)
+
+fire("cmd.panel", { seq = 603, op = "tasks.fetch", args = { view = "project", project_id = "p-kids", force = true } })
+local s21 = getState("todoist")
+check("the project view holds parent, children and the stray", s21.view == "project:p-kids" and #s21.tasks == 4, #s21.tasks)
+
+-- panel: the tree indents children, marks orphans and warns on the cascade
+state_store["open_task"] = nil
+state_store["cmd.panel"] = nil
+state_store["todoist"] = s21
+assert(loadfile(PLUGIN_DIR .. "panel.luau"))()
+onOpen({})
+settlePanel()
+local parentRow = rowOf("kid-parent")
+local childRow = rowOf("kid-1")
+check("a child renders as its own row", childRow ~= nil)
+check("a child is indented past its parent", parentRow ~= nil and childRow ~= nil and childRow.props.paddingH > parentRow.props.paddingH, parentRow and parentRow.props.paddingH)
+check("children follow child_order", (function()
+	local one, two = rowOf("kid-1"), rowOf("kid-2")
+	if one == nil or two == nil then
+		return false
+	end
+	local order = {}
+	local function rec(n)
+		if type(n) ~= "table" then
+			return
+		end
+		if n.kind == "row" and type(n.props.key) == "string" and n.props.key:sub(1, 1) == "t" then
+			order[#order + 1] = n.props.key
+		end
+		for _, c in ipairs(n.children or {}) do
+			rec(c)
+		end
+	end
+	rec(rendered)
+	for i, k in ipairs(order) do
+		if k == "tkid-2" then
+			return order[i - 1] == "tkid-1"
+		end
+	end
+	return false
+end)())
+check("a child whose parent is absent is labelled", hasLabelText("ui.panel.subtask"))
+
+local chkParent = findButton(function(p)
+	return p.key == "chkkid-parent"
+end)
+if chkParent then
+	chkParent.props.onClick()
+end
+local doParent = findButton(function(p)
+	return p.text == "ui.panel.complete_subtasks"
+end)
+check("completing a parent warns about the cascade", doParent ~= nil, doParent and doParent.props.text)
+check("the warning counts the children", (function()
+	for _, call in ipairs(tr_calls) do
+		if call.key == "ui.panel.complete_subtasks" and call.subs and call.subs.count == 2 then
+			return true
+		end
+	end
+	return false
+end)())
+
+-- the add-child input sends a structured create with the parent id
+local subBtn = findButton(function(p)
+	return p.key == "subkid-parent"
+end)
+check("a row offers an add-sub-task button", subBtn ~= nil)
+if subBtn then
+	subBtn.props.onClick()
+end
+local subInput = findInput(function(p)
+	return p.placeholder == "ui.panel.subtask.placeholder"
+end)
+check("the add-child composer opens inline", subInput ~= nil)
+state_store["cmd.panel"] = nil
+if subInput then
+	subInput.props.onChange("Pack plates")
+end
+local subAdd = findButton(function(p)
+	return p.tooltip == "ui.panel.subtask_add"
+end)
+check("the composer offers an add button", subAdd ~= nil)
+if subAdd then
+	subAdd.props.onClick()
+end
+local subCmd = getState("cmd.panel")
+check("adding a child sends task.create with parent_id", subCmd ~= nil and subCmd.op == "task.create" and subCmd.args and subCmd.args.parent_id == "kid-parent", subCmd and subCmd.args and subCmd.args.parent_id)
+check("the child inherits the parent's project", subCmd ~= nil and subCmd.args and subCmd.args.project_id == "p-kids", subCmd and subCmd.args and subCmd.args.project_id)
+settlePanel()
+
+-- service: closing a parent removes its cached children too
+state_store["cmd.panel"] = nil
+fire("cmd.panel", { seq = 700, op = "task.complete", args = { id = "kid-parent" } })
+local s21b = getState("todoist")
+check("completing a parent drops its children", s21b.views["project:p-kids"] ~= nil and s21b.views["project:p-kids"].count == 1, s21b.views["project:p-kids"] and s21b.views["project:p-kids"].count)
+check("the stray child is kept", (function()
+	local v = s21b.views["project:p-kids"]
+	return v ~= nil and v.tasks[1] ~= nil and v.tasks[1].id == "kid-stray"
+end)())
 
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

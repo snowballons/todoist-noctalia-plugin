@@ -326,13 +326,17 @@ local function invalid(message)
 end
 
 -- Structured create. Unlike quickAdd this returns the new task (with its id).
--- fields: content (required), project_id, section_id, priority, description,
--- due_string, labels.
+-- fields: content (required), project_id, section_id, parent_id, priority,
+-- description, due_string, labels.
+-- `parent_id` makes the task a sub-task; the API inherits the parent's project
+-- when project_id is omitted, and rejects a section_id that belongs to another
+-- project.
 function M.createTask(token, fields, cb)
 	local body, n = pick(fields, {
 		content = true,
 		project_id = true,
 		section_id = true,
+		parent_id = true,
 		priority = true,
 		description = true,
 		due_string = true,

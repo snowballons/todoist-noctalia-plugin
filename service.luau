@@ -692,6 +692,34 @@ local function dropFromSearch(id)
 	s.count = #s.tasks
 end
 
+-- Todoist completes or deletes a task together with its sub-tasks, so the
+-- local cache has to drop the descendants too or their rows would linger until
+-- the next refresh. Ids are matched through parent_id over every held view.
+local function removeWithDescendants(id)
+	local doomed = { [id] = true }
+	local changed = true
+	while changed do
+		changed = false
+		for _, v in pairs(snapshot.views) do
+			local list = type(v) == "table" and v.tasks or nil
+			if type(list) == "table" then
+				for _, t in ipairs(list) do
+					local pid = t.parent_id ~= nil and tostring(t.parent_id) or nil
+					local tid = tostring(t.id)
+					if pid ~= nil and doomed[pid] and not doomed[tid] then
+						doomed[tid] = true
+						changed = true
+					end
+				end
+			end
+		end
+	end
+	for victim in pairs(doomed) do
+		removeFromViews(victim)
+		dropFromSearch(victim)
+	end
+end
+
 local function patchInViews(id, patch)
 	local any = false
 	for _, v in pairs(snapshot.views) do
@@ -793,6 +821,19 @@ local function opTasksSearch(args, done)
 	end)
 end
 
+-- Fields Quick Add's natural-language parser cannot express. When any of them
+-- is present the op takes the structured POST /tasks path instead, which is
+-- exact: nothing is guessed from the text. A due date still travels as
+-- due_string, which the API parses itself.
+local STRUCTURED_CREATE_FIELDS = {
+	parent_id = true,
+	project_id = true,
+	section_id = true,
+	priority = true,
+	labels = true,
+	due_string = true,
+}
+
 local function opTaskCreate(args, done)
 	local text = noctalia.string.trim(tostring((args and args.text) or ""))
 	if text == "" then
@@ -805,17 +846,42 @@ local function opTaskCreate(args, done)
 		return
 	end
 	local note = args and (args.note or args.description)
-	-- POST is never retried: a lost response may still have created the task.
-	api.quickAdd(token, text, note, function(r)
+	local structured = false
+	local fields = {}
+	if args ~= nil then
+		for k in pairs(STRUCTURED_CREATE_FIELDS) do
+			if args[k] ~= nil then
+				fields[k] = args[k]
+				structured = true
+			end
+		end
+	end
+
+	-- POST is never retried either way: a lost response may still have created
+	-- the task, so the panel is told the outcome is unknown.
+	local function finish(r)
 		if r.ok then
-			done({ ok = true })
+			done({ ok = true, data = type(r.data) == "table" and { id = r.data.id } or nil })
 			enqueueInternal("tasks.refresh", {})
+			-- A project view is not part of refreshAll, so re-read whichever
+			-- view the panel is actually showing (a new sub-task lands there).
+			enqueueInternal("tasks.refetch", {})
 		elseif r.err and api.isTransient(r.err.kind) then
 			done({ ok = false, unknown_outcome = true, err = r.err })
 		else
 			done({ ok = false, err = r.err })
 		end
-	end)
+	end
+
+	if not structured then
+		api.quickAdd(token, text, note, finish)
+		return
+	end
+	fields.content = text
+	if note ~= nil then
+		fields.description = note
+	end
+	api.createTask(token, fields, finish)
 end
 
 -- Idempotent, so it is retried; if the answer is still unknown the confirming
@@ -832,8 +898,7 @@ local function opTaskComplete(args, done)
 		return
 	end
 	local function applied(reconciled)
-		removeFromViews(id)
-		dropFromSearch(id)
+		removeWithDescendants(id)
 		refreshCounts()
 		publish()
 		persist()
@@ -927,8 +992,7 @@ local function opTaskDelete(args, done)
 		return
 	end
 	local function applied(reconciled)
-		removeFromViews(id)
-		dropFromSearch(id)
+		removeWithDescendants(id)
 		refreshCounts()
 		publish()
 		persist()

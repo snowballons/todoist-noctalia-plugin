@@ -61,6 +61,11 @@ local edit = nil
 local editKey = 0
 local editErr = nil
 
+-- Sub-task composer: the parent whose row has an open add-child input.
+local subtaskParentId = nil
+local subtaskText = ""
+local subtaskKey = 0
+
 -- Forward declaration: callbacks defined above render() below.
 local render
 local defaultsSummary
@@ -244,6 +249,7 @@ local function goView(key)
 	highlightId = nil
 	actionId, actionHover = nil, nil
 	expandedDescId = nil
+	subtaskParentId = nil
 	if client.send("tasks.fetch", { view = key }) then
 		render()
 	end
@@ -260,6 +266,7 @@ local function openProject(id)
 	highlightId = nil
 	actionId, actionHover = nil, nil
 	expandedDescId = nil
+	subtaskParentId = nil
 	if client.send("tasks.fetch", { view = "project", project_id = id }) then
 		render()
 	end
@@ -372,6 +379,42 @@ end
 -- Complete a task, or reopen it when it is already closed. Both are
 -- idempotent server-side; an unknown outcome is resolved by refreshing rather
 -- than by guessing.
+local function submitSubtask(parent)
+	if client.busy() then
+		return
+	end
+	local text = noctalia.string.trim(subtaskText)
+	if text == "" then
+		return
+	end
+	local args = { text = text, parent_id = tostring(parent.id) }
+	-- Sending the project as well keeps the child in the parent's project even
+	-- if the API's inheritance rules change; the section is left alone because
+	-- the API rejects a section from another project.
+	if type(parent.project_id) == "string" and parent.project_id ~= "" then
+		args.project_id = parent.project_id
+	end
+	if client.send("task.create", args) then
+		subtaskText = ""
+		subtaskParentId = nil
+		subtaskKey = subtaskKey + 1
+		render()
+	end
+end
+
+local function toggleSubtask(t)
+	local id = tostring(t.id)
+	if subtaskParentId == id then
+		subtaskParentId = nil
+	else
+		subtaskParentId = id
+		subtaskText = ""
+		subtaskKey = subtaskKey + 1
+	end
+	actionId, actionHover = nil, nil
+	render()
+end
+
 local function toggleTask(t)
 	if client.busy() then
 		return
@@ -497,9 +540,15 @@ local function toggleAction(t)
 	render()
 end
 
-local function actionBar(t)
+local function actionBar(t, childCount)
 	local id = tostring(t.id)
 	local closed = t.checked == true
+	-- Todoist closes sub-tasks along with their parent, so say so before the
+	-- user presses the button.
+	local doLabel = noctalia.tr(closed and "ui.panel.reopen" or "ui.panel.complete")
+	if not closed and (childCount or 0) > 0 then
+		doLabel = noctalia.tr("ui.panel.complete_subtasks", { count = childCount })
+	end
 	return ui.row({
 		key = "aa" .. id,
 		gap = 6,
@@ -509,7 +558,7 @@ local function actionBar(t)
 	}, {
 		ui.button({
 			key = "do" .. id,
-			text = noctalia.tr(closed and "ui.panel.reopen" or "ui.panel.complete"),
+			text = doLabel,
 			variant = "primary",
 			controlSize = "sm",
 			onHover = "onActionHover",
@@ -568,7 +617,7 @@ local function descriptionBlock(t)
 	})
 end
 
-local function taskRow(t, border)
+local function taskRow(t, border, depth, orphan)
 	local rowItems = {}
 
 	local p = tonumber(t.p) or 4
@@ -597,6 +646,11 @@ local function taskRow(t, border)
 	if tonumber(t.p) == 1 then
 		metaParts[#metaParts + 1] = noctalia.tr("priority.p1")
 	end
+	-- A sub-task whose parent is not in this view (an overdue child, say) would
+	-- otherwise look like an ordinary task sitting at the wrong level.
+	if orphan then
+		metaParts[#metaParts + 1] = noctalia.tr("ui.panel.subtask")
+	end
 	if hasDescription(t) then
 		local exp = expandedDescId == tostring(t.id)
 		metaParts[#metaParts + 1] = exp and (noctalia.tr("ui.panel.edit.description") .. " ▴") or (noctalia.tr("ui.panel.edit.description") .. " ▾")
@@ -614,6 +668,17 @@ local function taskRow(t, border)
 	end
 	rowItems[#rowItems + 1] = ui.column({ gap = 1, flexGrow = 1 }, sectionItems)
 
+	rowItems[#rowItems + 1] = ui.button({
+		key = "sub" .. tostring(t.id),
+		glyph = "corner-down-right",
+		variant = "ghost",
+		controlSize = "sm",
+		tooltip = noctalia.tr("ui.panel.subtask"),
+		enabled = not client.busy(),
+		onClick = function()
+			toggleSubtask(t)
+		end,
+	})
 	rowItems[#rowItems + 1] = ui.button({
 		glyph = "external-link",
 		variant = "ghost",
@@ -659,7 +724,7 @@ local function taskRow(t, border)
 		align = "center",
 		key = "t" .. tostring(t.id),
 		paddingV = 4,
-		paddingH = 6,
+		paddingH = 6 + 16 * (depth or 0),
 		radius = 6,
 		border = border,
 		borderWidth = border and 1 or nil,
@@ -669,7 +734,53 @@ local function taskRow(t, border)
 	}, rowItems)
 end
 
-local function taskItem(t)
+local function subtaskComposer(parent)
+	local id = tostring(parent.id)
+	return ui.row({
+		key = "sub" .. id,
+		gap = 6,
+		align = "center",
+		paddingH = 22,
+		paddingV = 2,
+	}, {
+		ui.input({
+			key = "subin" .. tostring(subtaskKey),
+			value = "",
+			placeholder = noctalia.tr("ui.panel.subtask.placeholder"),
+			flexGrow = 1,
+			controlSize = "sm",
+			focus = true,
+			onChange = function(v)
+				subtaskText = v or ""
+			end,
+			onSubmit = function()
+				submitSubtask(parent)
+			end,
+		}),
+		ui.button({
+			glyph = "plus",
+			variant = "primary",
+			controlSize = "sm",
+			tooltip = noctalia.tr("ui.panel.subtask_add"),
+			enabled = not client.busy(),
+			onClick = function()
+				submitSubtask(parent)
+			end,
+		}),
+		ui.button({
+			glyph = "x",
+			variant = "ghost",
+			controlSize = "sm",
+			onClick = function()
+				subtaskParentId = nil
+				subtaskText = ""
+				render()
+			end,
+		}),
+	})
+end
+
+local function taskItem(t, depth, childCount, orphan)
 	local id = tostring(t.id)
 	local expanded = actionId == id
 	local border = nil
@@ -682,9 +793,12 @@ local function taskItem(t)
 			border = ACTION_OPEN
 		end
 	end
-	local children = { taskRow(t, border) }
+	local children = { taskRow(t, border, depth, orphan) }
 	if expanded then
-		children[#children + 1] = actionBar(t)
+		children[#children + 1] = actionBar(t, childCount)
+	end
+	if subtaskParentId == id then
+		children[#children + 1] = subtaskComposer(t)
 	end
 	if expandedDescId == id and hasDescription(t) then
 		children[#children + 1] = descriptionBlock(t)
@@ -811,6 +925,39 @@ local function quickAddBlock()
 	return ui.column({ key = "qa-block", gap = 6 }, items)
 end
 
+-- Rebuild the hierarchy from the flat view the API returns. A node is a root
+-- when it has no parent or when its parent is not in this view, which matters
+-- for filter views: an overdue child whose parent is not overdue must still
+-- render (marked as a sub-task) instead of disappearing.
+local MAX_INDENT_DEPTH = 3
+
+local function taskTree(tasks)
+	local byId, children, roots = {}, {}, {}
+	for _, t in ipairs(tasks) do
+		byId[tostring(t.id)] = t
+	end
+	for _, t in ipairs(tasks) do
+		local pid = t.parent_id ~= nil and tostring(t.parent_id) or nil
+		if pid ~= nil and pid ~= tostring(t.id) and byId[pid] ~= nil then
+			children[pid] = children[pid] or {}
+			table.insert(children[pid], t)
+		else
+			roots[#roots + 1] = t
+		end
+	end
+	for _, list in pairs(children) do
+		table.sort(list, function(a, b)
+			local oa = tonumber(a.child_order) or 0
+			local ob = tonumber(b.child_order) or 0
+			if oa ~= ob then
+				return oa < ob
+			end
+			return dates.dueSortKey(a.due) < dates.dueSortKey(b.due)
+		end)
+	end
+	return roots, children, byId
+end
+
 local function taskList()
 	local tasks = snap.tasks or {}
 	local rows = {}
@@ -827,12 +974,26 @@ local function taskList()
 			color = MUTED,
 		})
 	else
-		for _, t in ipairs(tasks) do
+		local roots, children, byId = taskTree(tasks)
+		local function append(t, depth)
+			local pid = t.parent_id ~= nil and tostring(t.parent_id) or nil
+			local orphan = pid ~= nil and pid ~= tostring(t.id) and byId[pid] == nil
+			local kids = children[tostring(t.id)]
 			if confirmDeleteId ~= nil and tostring(t.id) == confirmDeleteId then
 				rows[#rows + 1] = confirmRow(t)
 			else
-				rows[#rows + 1] = taskItem(t)
+				rows[#rows + 1] = taskItem(t, depth, kids ~= nil and #kids or 0, orphan)
 			end
+			-- Deep nesting is bounded: past three levels the indent costs more
+			-- than the hierarchy tells the reader.
+			if kids ~= nil and depth < MAX_INDENT_DEPTH then
+				for _, c in ipairs(kids) do
+					append(c, depth + 1)
+				end
+			end
+		end
+		for _, t in ipairs(roots) do
+			append(t, 0)
 		end
 	end
 
@@ -1709,6 +1870,7 @@ function onClose()
 	highlightId = nil
 	actionId, actionHover = nil, nil
 	expandedDescId = nil
+	subtaskParentId = nil
 	undoTask = nil
 	undoExpiry = nil
 
