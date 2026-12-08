@@ -43,7 +43,12 @@ end
 
 -- ── stub noctalia ───────────────────────────────────────────────
 local env = {}
-local cfg = { token = "", token_file = "", max_retries = 1, cache_tasks = false, confirm_delete = true, default_project = "", default_labels = {}, default_priority = "none" }
+local cfg = {
+	token = "", token_file = "", max_retries = 1, cache_tasks = false, confirm_delete = true,
+	default_project = "", default_labels = {}, default_priority = "none",
+	reminders_enabled = false, reminder_lead_minutes = 15, daily_digest = true,
+	digest_time = "09:00", tomorrow_preview = false,
+}
 local log_lines = {}
 local notified = {}
 local runasync = {}
@@ -99,11 +104,26 @@ noctalia = {
 	fileExists = function(path)
 		return cache_files[path] ~= nil or env["file:" .. tostring(path)] ~= nil
 	end,
-	removeFile = function() end,
-	writeFile = function()
+	removeFile = function(path)
+		cache_files[path] = nil
+	end,
+	-- A real-ish filesystem: modules that persist (cache, reminder ledger,
+	-- outbox) can be reloaded in the same test and read their own writes back.
+	writeFile = function(path, content)
+		-- The task cache is simulated by cache_files fixtures instead; persisting
+		-- it for real would carry one test's snapshot into the next. The reminder
+		-- ledger and the outbox do need real round-trips.
+		if not tostring(path):find("snapshot%.json", 1) then
+			cache_files[path] = content
+		end
 		return true
 	end,
-	renameFile = function()
+	renameFile = function(from, to)
+		if tostring(from):find("snapshot%.json", 1) then
+			return true
+		end
+		cache_files[to] = cache_files[from]
+		cache_files[from] = nil
 		return true
 	end,
 	pluginDataDir = function()
@@ -185,11 +205,11 @@ noctalia = {
 	log = function(m)
 		table.insert(log_lines, m)
 	end,
-	notify = function(t, b)
-		table.insert(notified, { ok = true, title = t, body = b })
+	notify = function(t, b, opts)
+		table.insert(notified, { ok = true, title = t, body = b, opts = opts })
 	end,
-	notifyError = function(t, b)
-		table.insert(notified, { ok = false, title = t, body = b })
+	notifyError = function(t, b, opts)
+		table.insert(notified, { ok = false, title = t, body = b, opts = opts })
 	end,
 	fuzzyScore = function(needle, haystack)
 		if needle == nil or needle == "" then
@@ -261,6 +281,9 @@ local DUE = { date = "2026-10-10", string = "Oct 10", is_recurring = false, lang
 local T_OVERDUE = { id = "t1", content = "Pay rent", project_id = "p-home", priority = 4, due = DUE, labels = {}, checked = false }
 local T_TODAY = { id = "t2", content = "Write report", project_id = "p-work", priority = 2, due = DUE, labels = {}, checked = false }
 local T_INBOX = { id = "t3", content = "Read article", project_id = "p-inbox", priority = 1, labels = {}, checked = false }
+-- Timed fixture for the reminder tests. Its due date is set by the test once
+-- the clock is fixed, and the combined reminder filter serves it.
+local REMINDER_TASK = nil
 
 -- Sub-task fixtures. The API returns children in the same flat list as their
 -- parent, so the client has to rebuild the hierarchy.
@@ -359,6 +382,14 @@ function route(req)
 		end
 		if q == "priority:4" then
 			return resp(200, { results = { T_OVERDUE } })
+		end
+		-- One request feeds every reminder trigger.
+		if q == "overdue | today | tomorrow" then
+			local out = { T_OVERDUE, T_TODAY }
+			if REMINDER_TASK ~= nil then
+				out[#out + 1] = REMINDER_TASK
+			end
+			return resp(200, { results = out })
 		end
 		-- search: <term> matches tasks containing every word, in any order, and
 		-- honours the backslash escapes the client adds.
@@ -1056,7 +1087,7 @@ check("seq is a number", cmd and type(cmd.seq) == "number")
 
 -- ── T10: widget ─────────────────────────────────────────────────
 print("\n== T10 widget ==")
-local glyphSet, tooltipSet = nil, nil
+local glyphSet, tooltipSet, textSet = nil, nil, nil
 barWidget = {
 	setGlyph = function(g)
 		glyphSet = g
@@ -1064,11 +1095,18 @@ barWidget = {
 	setTooltip = function(t)
 		tooltipSet = t
 	end,
+	setText = function(t)
+		textSet = t
+	end,
 }
 toggled = {}
 assert(loadfile(PLUGIN_DIR .. "widget.luau"))()
 check("widget sets a glyph", glyphSet == "checklist", glyphSet)
 check("widget sets a tooltip", tooltipSet == "widget.tooltip", tooltipSet)
+check("widget shows the overdue count", textSet == "1", textSet)
+fire("todoist", { counts = { overdue = 0 } })
+check("widget hides a zero count", textSet == "", textSet)
+fire("todoist", snap)
 onClick()
 check("widget click toggles panel", #toggled == 1 and toggled[1] == "snowballons/todoist-manager:manager", toggled[1])
 
@@ -2659,6 +2697,165 @@ if bcmd2 ~= nil then
 	})
 end
 check("a partial failure keeps the failed row selected", hasLabelText("ui.panel.select.partial"))
+
+-- ── T24: reminders (Issue 3) ─────────────────────────────────
+print("\n== T24 reminders ==")
+local reminders = require("./lib/reminders.luau")
+
+check("parseClock 09:05", select(1, reminders.parseClock("09:05")) == 9 and select(2, reminders.parseClock("09:05")) == 5)
+check("parseClock 9:00", select(1, reminders.parseClock("9:00")) == 9)
+check("parseClock rejects 24:00", reminders.parseClock("24:00") == nil)
+check("parseClock rejects 9:0", reminders.parseClock("9:0") == nil)
+check("key carries the due date", reminders.key("due", "x", "2026-01-01") == "due|x|2026-01-01")
+check("canFire: no entry", reminders.canFire(nil, 10) == true)
+check("canFire: fired", reminders.canFire({ fired_at = 1 }, 10) == false)
+check("canFire: snoozed", reminders.canFire({ fired_at = 1, snoozed_until = 100 }, 50) == false)
+check("canFire: snooze elapsed", reminders.canFire({ fired_at = 1, snoozed_until = 100 }, 100) == true)
+
+local wall = os.time({ year = 2026, month = 7, day = 1, hour = 9, min = 30, sec = 0 })
+local wallStr = os.date("%Y-%m-%dT%H:%M:%S", wall)
+check("timedEpoch: floating local time", reminders.timedEpoch({ date = wallStr }) == wall * 1000, reminders.timedEpoch({ date = wallStr }))
+check("timedEpoch: all-day has no time", reminders.timedEpoch({ date = "2026-07-01" }) == nil)
+check("timedEpoch: malformed is nil", reminders.timedEpoch({ date = "tomorrow" }) == nil)
+
+do
+	local utcT = os.time({ year = 2026, month = 7, day = 1, hour = 9, min = 30, sec = 0 })
+	local off = utcT - os.time(os.date("!*t", utcT))
+	local z = reminders.timedEpoch({ date = "2026-07-01T09:30:00Z" })
+	check("timedEpoch: Z is converted from UTC", z == (utcT + off) * 1000, z)
+end
+
+cache_files = {}
+do
+	local m = { [reminders.key("due", "x", "2026-07-01")] = { fired_at = 123 } }
+	check("ledger save/load round-trips", reminders.save(m) == true)
+	local back = reminders.load()
+	check("ledger entry survives the round-trip", back["due|x|2026-07-01"] ~= nil and back["due|x|2026-07-01"].fired_at == 123, back["due|x|2026-07-01"] and back["due|x|2026-07-01"].fired_at)
+	check("ledger is chmod 600", (function()
+		for _, argv in ipairs(runasync) do
+			if argv[1] == "chmod" and argv[2] == "600" and tostring(argv[3]):find("reminders.json", 1, true) then
+				return true
+			end
+		end
+		return false
+	end)())
+end
+
+cache_files = {}
+env = { TODOIST_API_TOKEN = "valid-token" }
+cfg.token = ""
+cfg.token_file = ""
+cfg.max_retries = 1
+cfg.reminders_enabled = true
+cfg.reminder_lead_minutes = 15
+cfg.daily_digest = false
+cfg.tomorrow_preview = false
+T_OVERDUE.checked = false
+T_TODAY.checked = false
+MUT.tasks.t1, MUT.tasks.t2, MUT.tasks.t3 = T_OVERDUE, T_TODAY, T_INBOX
+
+local base = os.time({ year = 2026, month = 12, day = 8, hour = 10, min = 0, sec = 0 })
+clock = base * 1000
+REMINDER_TASK = {
+	id = "r-timed",
+	content = "Standup",
+	project_id = "p-work",
+	priority = 1,
+	labels = {},
+	checked = false,
+	due = { date = os.date("%Y-%m-%dT%H:%M:%S", base + 600), string = "10:10", is_recurring = false, lang = "en" },
+}
+MUT.tasks["r-timed"] = REMINDER_TASK
+
+notified = {}
+calls = {}
+req_cache["lib/reminder_engine.luau"] = nil
+loadService()
+update()
+local s24 = getState("todoist")
+check("combined reminder refresh is requested", countCalls(function(c)
+	return c.url:find("tasks/filter", 1, true) ~= nil and c.url:find("overdue", 1, true) ~= nil and c.url:find("tomorrow", 1, true) ~= nil
+end) >= 1)
+check("reminder inputs are published apart from views", type(s24.reminders) == "table" and #s24.reminders.tasks == 3, s24.reminders and #s24.reminders.tasks)
+check("a task due in 10 min notifies once", #notified == 1, #notified)
+check("the toast names the task", notified[1] ~= nil and notified[1].title == "Standup", notified[1] and notified[1].title)
+check("the toast carries three actions", notified[1] ~= nil and notified[1].opts ~= nil and #notified[1].opts.actions == 3, notified[1] and notified[1].opts and #notified[1].opts.actions)
+check("the toast routes to onReminderAction", notified[1] ~= nil and notified[1].opts.onAction == "onReminderAction")
+check("the toast context is the task id", notified[1] ~= nil and notified[1].opts.context == "r-timed")
+
+update()
+check("a second tick does not repeat the toast", #notified == 1, #notified)
+
+-- A restart must reload the ledger from disk, not from the module cache.
+req_cache["lib/reminder_engine.luau"] = nil
+loadService()
+update()
+check("a restart does not repeat the toast", #notified == 1, #notified)
+
+-- Snooze: silent until the snooze window ends, then exactly once more.
+onReminderAction("snooze", "r-timed")
+notified = {}
+clock = clock + 60 * 1000
+update()
+check("a snoozed reminder stays quiet", #notified == 0, #notified)
+clock = clock + 9 * 60 * 1000
+update()
+check("the snooze ends with one new toast", #notified == 1, #notified)
+check("the reminder is re-armed as a due toast", notified[1] ~= nil and notified[1].title == "Standup", notified[1] and notified[1].title)
+
+-- The Complete button runs the normal close path.
+REMINDER_TASK.checked = false
+onReminderAction("complete", "r-timed")
+check("the toast Complete action closes the task", REMINDER_TASK.checked == true)
+
+do
+	local opened = #toggled
+	onReminderAction("open", "")
+	check("the toast Open action opens the panel", #toggled == opened + 1 and toggled[#toggled] == "snowballons/todoist-manager:manager")
+end
+
+-- Daily overdue digest: once per day, never twice.
+REMINDER_TASK = nil
+MUT.tasks["r-timed"] = nil
+cache_files = {}
+notified = {}
+T_OVERDUE.checked = false
+clock = base * 1000
+cfg.daily_digest = true
+cfg.digest_time = "00:00"
+req_cache["lib/reminder_engine.luau"] = nil
+loadService()
+update()
+local digest = nil
+for _, n in ipairs(notified) do
+	if n.title == "notify.overdue_title" then
+		digest = n
+	end
+end
+check("the overdue digest fires", digest ~= nil, #notified)
+check("the digest counts the overdue tasks", digest ~= nil and lastSubs("notify.overdue_title") ~= nil and lastSubs("notify.overdue_title").count == 2, lastSubs("notify.overdue_title") and lastSubs("notify.overdue_title").count)
+update()
+local digestCount = 0
+for _, n in ipairs(notified) do
+	if n.title == "notify.overdue_title" then
+		digestCount = digestCount + 1
+	end
+end
+check("the digest fires once per day", digestCount == 1, digestCount)
+
+-- Disabling reminders stops both polling and toasts.
+cfg.reminders_enabled = false
+notified = {}
+calls = {}
+req_cache["lib/reminder_engine.luau"] = nil
+loadService()
+update()
+check("disabled reminders send nothing", #notified == 0, #notified)
+check("disabled reminders do not poll", countCalls(function(c)
+	return c.url:find("tomorrow", 1, true) ~= nil
+end) == 0)
+cfg.daily_digest = true
+cfg.digest_time = "09:00"
 
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

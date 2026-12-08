@@ -10,6 +10,7 @@
 local api = require("./lib/api.luau")
 local cache = require("./lib/cache.luau")
 local dates = require("./lib/dates.luau")
+local reminderEngineModule = require("./lib/reminder_engine.luau")
 
 local SCHEMA = 1
 local WATCHDOG_MS = 30000 -- documented http() has no timeout
@@ -17,6 +18,9 @@ local RETRY_DELAY_MS = 2000
 local RATE_LIMIT_DELAY_MS = 10000 -- 429: no Retry-After header accessible, use fixed backoff
 local VIEW_TTL_MS = 60 * 1000
 local PROJECTS_TTL_MS = 5 * 60 * 1000
+-- One request feeds every reminder trigger: a timed due, the overdue digest
+-- and the optional tomorrow preview.
+local REMINDER_QUERY = "overdue | today | tomorrow"
 -- Longest search term forwarded to the API. The filter query itself is capped
 -- at 1024 characters; anything near this is already past useful.
 local SEARCH_MAX_QUERY = 120
@@ -124,12 +128,37 @@ local snapshot = {
 	search = nil, -- { query, tasks, count, fetched_at } — latest server search
 	sections = {}, -- project_id -> { { id, name, child_order } }
 	sections_at = {}, -- project_id -> stamp
+	-- Reminder inputs are kept apart from snapshot.views so the panel's TTL
+	-- logic can never evict them. { tasks, fetched_at }
+	reminders = nil,
 	error = nil,
 }
 
 local function publish()
 	noctalia.state.set("todoist", snapshot)
 end
+
+local function projectNameOf(id)
+	for _, p in ipairs(snapshot.projects or {}) do
+		if p.id == id then
+			return p.name
+		end
+	end
+	return nil
+end
+
+-- The engine owns the ledger and the notification policy; the service only
+-- supplies settings, a clock, the notifier and the panel id.
+local reminderEngine = reminderEngineModule.new({
+	cfg = cfg,
+	nowMs = noctalia.nowMs,
+	notify = function(title, body, options)
+		noctalia.notify(title, body, options)
+	end,
+	openPanel = function()
+		noctalia.togglePanel("snowballons/todoist-manager:manager")
+	end,
+})
 
 local function setActiveView(key)
 	snapshot.view = key
@@ -333,6 +362,33 @@ local function fetchView(token, key, spec, cb)
 	end
 end
 
+-- Reminder inputs: one combined filter. Not part of the refresh chain's
+-- success contract — a reminder refresh must never fail the panel's refresh.
+local function fetchReminders(token, cb)
+	retryTransient(function(c)
+		api.filterTasks(token, REMINDER_QUERY, c)
+	end, function(r)
+		if not r.ok then
+			cb(false, r.err)
+			return
+		end
+		local items = {}
+		for _, t in ipairs(r.items or {}) do
+			if t.is_deleted ~= true then
+				items[#items + 1] = normTask(t)
+			end
+		end
+		sortTasks(items)
+		snapshot.reminders = { tasks = items, fetched_at = noctalia.nowMs() }
+		reminderEngine.markRefreshed(noctalia.nowMs())
+		-- Evaluate right after the fetch so a due reminder is not delayed by up
+		-- to a tick; the ledger makes a redundant evaluation harmless.
+		reminderEngine.evaluate(items, projectNameOf)
+		publish()
+		cb(true)
+	end)
+end
+
 -- Completed tasks from the last 7 days. The completed endpoint returns a
 -- different shape: items have task_id (the real task id) instead of id, and
 -- there is no is_deleted flag. Builds normTask-compatible objects with
@@ -476,6 +532,17 @@ local function refreshAll(done)
 		end,
 		function(cb)
 			fetchView(token, "inbox", { kind = "inbox" }, cb)
+		end,
+		function(cb)
+			if not reminderEngine.enabled() then
+				cb(true)
+				return
+			end
+			-- Auxiliary: swallow the error so a reminder read cannot mark the
+			-- whole snapshot as failed.
+			fetchReminders(token, function()
+				cb(true)
+			end)
 		end,
 	}, function(err)
 		snapshot.loading = false
@@ -755,6 +822,21 @@ end
 
 -- ── ops ─────────────────────────────────────────────────────────
 local enqueueInternal
+
+local function opRemindersRefresh(done)
+	if not reminderEngine.enabled() then
+		done({ ok = true })
+		return
+	end
+	local token = resolveToken()
+	if token == nil then
+		done({ ok = false, err = { kind = "config", status = 0, message = "missing token" } })
+		return
+	end
+	fetchReminders(token, function(ok, err)
+		done({ ok = ok, err = err })
+	end)
+end
 
 local function opPing(done)
 	local token = resolveToken()
@@ -1521,6 +1603,8 @@ local function handleOp(op, args, done)
 		refetchActive(done)
 	elseif op == "tasks.search" then
 		opTasksSearch(args, done)
+	elseif op == "reminders.refresh" then
+		opRemindersRefresh(done)
 	elseif op == "meta.load" then
 		opMetaLoad(args, done)
 	elseif op == "task.create" then
@@ -1656,6 +1740,21 @@ local booted = false
 function update()
 	local now = noctalia.nowMs()
 
+	-- Reminder scheduling. Disabled means no polling and no toasts at all.
+	if reminderEngine.enabled() then
+		if snapshot.reminders ~= nil then
+			reminderEngine.evaluate(snapshot.reminders.tasks, projectNameOf)
+		end
+		-- The first tick's tasks.refresh also loads reminders, so only schedule a
+		-- dedicated combined request after boot has run.
+		if booted and reminderEngine.refreshDue(now) then
+			-- Mark first: a queued refresh that fails should not be retried on
+			-- every tick. The next window is five minutes away.
+			reminderEngine.markRefreshed(now)
+			enqueueInternal("reminders.refresh", {})
+		end
+	end
+
 	if busy and current ~= nil and now > current.deadline then
 		finishJob(current, { ok = false, err = { kind = "timeout", status = 0, message = "deadline" } })
 	end
@@ -1671,6 +1770,31 @@ function update()
 		booted = true
 		enqueueInternal("tasks.refresh", {})
 	end
+end
+
+-- Notification buttons name this function in `onAction`; Noctalia looks it up
+-- in the entry that posted the toast.
+function onReminderAction(id, context)
+	if id == "complete" then
+		enqueueInternal("task.complete", { id = tostring(context) })
+	elseif id == "snooze" then
+		reminderEngine.snooze(context)
+	elseif id == "open" then
+		noctalia.togglePanel("snowballons/todoist-manager:manager")
+	end
+end
+
+function onSuspend()
+	-- Nothing to release: the ledger is already on disk and requests are
+	-- single-shot. The hook exists so a future timer stays symmetrical.
+end
+
+function onResume()
+	-- Wall-clock time jumped by the whole sleep. Refresh now instead of
+	-- waiting for the next five-minute window, then let update() evaluate the
+	-- catch-up; the ledger keeps already-announced occurrences silent.
+	reminderEngine.invalidate()
+	enqueueInternal("tasks.refresh", {})
 end
 
 -- Test hook: noctalia msg plugin snowballons/todoist-manager:core all ping|refresh

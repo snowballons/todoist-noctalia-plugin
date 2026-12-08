@@ -93,6 +93,13 @@ and draft input text across closes.
   a batch **Undo**. A selected child of a selected parent is left out, because closing
   the parent already closes it. Partial failures keep the failed rows selected and say
   how many succeeded.
+- **Reminders** — when enabled, the service notifies you `reminder_lead_minutes`
+  before a task's timed due date. The toast offers **Complete**, **Snooze 10 min**,
+  and **Open panel**. A once-a-day digest reports overdue tasks at `digest_time`
+  and an optional preview does the same for tomorrow. The bar widget shows the
+  overdue count next to its glyph. Notifications are toast-only, so an overdue
+  task is announced at most once a day; a restarted service or a wake from sleep
+  does not repeat an announcement for the same due date.
 - **Edit form** — the pencil opens a form with title, description, priority, due
   date, project, section, and labels. **Save** sends only the changed fields.
   Use **Move** when the project or section changes (the API requires a separate
@@ -130,6 +137,11 @@ Settings → Bar. Its checklist glyph toggles the panel.
 | `default_labels` | `string_list` | *(empty)* | Shown as a hint under the panel's Quick Add field. Not appended to the text. |
 | `default_priority` | `select` | `none` | Shown as a hint under the panel's Quick Add field. Not appended to the text. |
 | `cache_tasks` | `bool` | `false` | Cache the last loaded tasks to disk so the panel paints before the first request completes. |
+| `reminders_enabled` | `bool` | `false` | Notify before timed due dates and run the overdue digest. |
+| `reminder_lead_minutes` | `int` | `15` | Minutes before a timed due date to notify; `0` means at the due time. |
+| `daily_digest` | `bool` | `true` | One notification a day with the number of overdue tasks. |
+| `digest_time` | `string` | `09:00` | Local `HH:MM` time for the daily digest and tomorrow preview. |
+| `tomorrow_preview` | `bool` | `false` | One notification a day with the number of tasks due tomorrow. |
 | `confirm_delete` | `bool` | `true` | Ask for confirmation in the panel before deleting a task. |
 | `quick_add_description` | `bool` | `false` | Show a secondary description input field by default in Quick Add. |
 | `max_retries` | `int` | `1` | How many times a failed read or idempotent write is retried (0–3). Create is never retried. |
@@ -156,6 +168,16 @@ dates, projects) is written in plain text to Noctalia's plugin data directory
 (directory mode `700`, file mode `600`). Nothing is sent anywhere except the
 Todoist API.
 
+**Reminder ledger** — `reminders.json` in the same directory records which
+task/due-date pairs were already announced (mode `600`). It stores task ids and
+timestamps, not titles, and is pruned after 30 days. Turning reminders off stops
+both the polling and the toasts.
+
+**Why a reminder might not fire on time** — a floating due time is scheduled in
+the system's local zone. A due date with a `Z` or a numeric offset is converted
+exactly; a due date carrying an IANA timezone that does not match the local
+zone is left to the next daily digest rather than fired at the wrong hour.
+
 **Retry policy** — reads and idempotent mutations (update, move, complete,
 reopen, delete) are retried up to `max_retries` times on network errors, server
 errors, or 429 rate-limit responses (429 uses a 10-second backoff). Create
@@ -180,7 +202,8 @@ typed `&` or `#` is searched literally.
 **Known limits** — Quick Add returns no task id, so the plugin refreshes its
 views after adding instead of inserting the task locally. There is no
 background sync; data is as fresh as the last open or manual refresh. The bar
-widget is a plain glyph and shows no count. Remote search is one request per
-pause in typing, not a live index. Labels are editable but not shown on task
+widget shows only the overdue count, not the full list. Remote search is one
+request per pause in typing, not a live index. Reminder toasts have no history
+centre, so they are missed if you are away when they appear. Labels are editable but not shown on task
 rows. Sections are assignable but project views are not grouped by them. The
 UI is English only.
