@@ -1775,6 +1775,16 @@ local function opOutboxDrain(done)
 
 	local function landed(realId)
 		replacePending(item.uuid, realId)
+		if item.op == "create" and type(realId) == "string" and realId ~= "" then
+			local temp = "tmp-" .. item.uuid
+			for _, queued in ipairs(outboxItems) do
+				if queued.op == "complete" and type(queued.args) == "table" and queued.args.id == temp then
+					queued.args.id = realId
+				elseif queued.op == "create" and type(queued.args) == "table" and queued.args.parent_id == temp then
+					queued.args.parent_id = realId
+				end
+			end
+		end
 		outboxModule.drop(outboxItems, item.uuid)
 		saveOutbox()
 		setActiveView(snapshot.view)
@@ -1793,6 +1803,15 @@ local function opOutboxDrain(done)
 			err = r.err,
 			content = item.args.content,
 		}
+		if item.op == "create" then
+			local temp = "tmp-" .. item.uuid
+			for i = #outboxItems, 1, -1 do
+				local queued = outboxItems[i]
+				if queued.op == "complete" and type(queued.args) == "table" and queued.args.id == temp then
+					table.remove(outboxItems, i)
+				end
+			end
+		end
 		outboxModule.drop(outboxItems, item.uuid)
 		saveOutbox()
 		setActiveView(snapshot.view)
