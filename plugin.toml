@@ -1,6 +1,6 @@
 id = "snowballons/todoist-manager"
 name = "Todoist Manager"
-version = "1.3.0"
+version = "1.4.0"
 plugin_api = 56
 author = "snowballons"
 license = "MIT"

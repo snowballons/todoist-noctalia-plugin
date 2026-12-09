@@ -33,7 +33,7 @@ Quick capture from the launcher with the `/td` prefix:
 
 ## Requirements
 
-- Noctalia v5.4.0 or newer (`plugin_api = 47`).
+- Noctalia v5.4.0 or newer (`plugin_api = 56`).
 - A Todoist account and an API token (Settings → Integrations → Developer → API
   token). Provide the token in one of these places; the first match wins:
   1. `TODOIST_API_TOKEN` in the environment Noctalia runs in.
