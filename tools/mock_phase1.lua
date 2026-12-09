@@ -47,8 +47,11 @@ local cfg = {
 	token = "", token_file = "", max_retries = 1, cache_tasks = false, confirm_delete = true,
 	default_project = "", default_labels = {}, default_priority = "none", apply_defaults = false,
 	reminders_enabled = false, reminder_lead_minutes = 15, daily_digest = true,
-	digest_time = "09:00", tomorrow_preview = false,
+	digest_time = "09:00", tomorrow_preview = false, offline_mode = "read",
 }
+-- Every request fails at the transport layer while this is true: the closest a
+-- test can get to unplugging the network.
+local net_down = false
 local log_lines = {}
 local notified = {}
 local runasync = {}
@@ -243,6 +246,10 @@ noctalia = {
 		end,
 	},
 	http = function(req, cb)
+		if net_down then
+			cb({ status = 0, body = nil })
+			return true
+		end
 		local r = route(req)
 		cb(r)
 		return true
@@ -531,11 +538,30 @@ function route(req)
 			return resp(400, { error = "commands required" })
 		end
 		local status = {}
+		local mapping = {}
 		for _, cmd in ipairs(commands) do
 			local uuid = tostring(cmd.uuid)
 			local id = tostring((cmd.args or {}).id)
 			local task = MUT.tasks[id]
-			if cmd.type == "item_close" then
+			if cmd.type == "item_add" then
+				MUT.next_id = (MUT.next_id or 0) + 1
+				local newId = "sync-new-" .. tostring(MUT.next_id)
+				local args = cmd.args or {}
+				MUT.tasks[newId] = {
+					id = newId,
+					content = tostring(args.content or ""),
+					description = args.description,
+					project_id = args.project_id,
+					section_id = args.section_id,
+					parent_id = args.parent_id,
+					priority = args.priority,
+					labels = args.labels or {},
+					checked = false,
+					due = type(args.due) == "table" and args.due or nil,
+				}
+				mapping[tostring(cmd.temp_id or uuid)] = newId
+				status[uuid] = "ok"
+			elseif cmd.type == "item_close" then
 				if task == nil then
 					status[uuid] = { error = "not found", error_code = 404 }
 				else
@@ -553,7 +579,7 @@ function route(req)
 				status[uuid] = { error = "unknown command type" }
 			end
 		end
-		return resp(200, { sync_status = status })
+		return resp(200, { sync_status = status, temp_id_mapping = mapping })
 	end
 
 	local mtask = path:match("^/tasks/([^/]+)$")
@@ -3208,6 +3234,136 @@ check("apply_defaults preselects the project", dcmd ~= nil and dcmd.args ~= nil 
 check("apply_defaults preselects labels", dcmd ~= nil and dcmd.args ~= nil and dcmd.args.labels ~= nil and dcmd.args.labels[1] == "home", dcmd and dcmd.args and dcmd.args.labels and dcmd.args.labels[1])
 check("apply_defaults maps the priority", dcmd ~= nil and dcmd.args ~= nil and dcmd.args.priority == 3, dcmd and dcmd.args and dcmd.args.priority)
 cfg.apply_defaults = false
+end
+
+-- ── T26: offline (Issue 2) ────────────────────────────────────
+do
+print("\n== T26 offline ==")
+local outbox = require("./lib/outbox.luau")
+local offline = require("./lib/offline.luau")
+
+local items = {}
+local it = outbox.addCreate(items, {
+	content = "Milk", project_id = "p-home", due_string = "tomorrow",
+	priority = 4, labels = { "home" }, token = "must-not-be-stored",
+}, 1000)
+check("a queued create is added", it ~= nil and #items == 1)
+check("the token is not stored", it ~= nil and it.args.token == nil)
+check("the due string is kept", it ~= nil and it.args.due_string == "tomorrow")
+check("the queued create has a temp row", it ~= nil and outbox.pendingTask(it).id == "tmp-" .. it.uuid and outbox.pendingTask(it).pending == true)
+local syncCmd = outbox.syncCommand(it)
+check("replay uses item_add", syncCmd.type == "item_add" and syncCmd.uuid == it.uuid and syncCmd.temp_id == it.uuid)
+check("replay sends the due as a Sync due object", syncCmd.args.due ~= nil and syncCmd.args.due.string == "tomorrow")
+check("replay carries the labels", syncCmd.args.labels ~= nil and syncCmd.args.labels[1] == "home")
+check("an empty task is refused", outbox.addCreate(items, { content = "  " }, 1) == nil)
+local full = {}
+for i = 1, outbox.MAX_ITEMS do
+	full[i] = { uuid = "u" .. i, op = "complete", args = { id = "x" } }
+end
+check("the queue cap refuses new items", outbox.addCreate(full, { content = "x" }, 1) == nil and #full == outbox.MAX_ITEMS)
+
+local net = offline.new(0)
+check("connectivity starts online", net.isOffline() == false)
+net.note({ ok = false, status = 0, err = { kind = "network", status = 0 } }, 10)
+check("a transport failure means offline", net.isOffline() == true)
+check("a probe is due immediately", net.probeDue(10) == true)
+net.markProbe(10)
+check("the next probe waits 5 s", net.probeDue(5009) == false and net.probeDue(5010) == true)
+local rejected = offline.new(0)
+rejected.note({ ok = false, status = 401, err = { kind = "auth", status = 401 } }, 1)
+check("a rejected token is not offline", rejected.isOffline() == false)
+local back = offline.new(0)
+back.note({ ok = false, status = 0, err = { kind = "timeout", status = 0 } }, 1)
+check("an HTTP answer brings it back online", back.note({ ok = true, status = 200 }, 2) == true and back.isOffline() == false)
+
+env = { TODOIST_API_TOKEN = "valid-token" }
+cfg.token = ""
+cfg.token_file = ""
+cfg.offline_mode = "queue"
+cfg.cache_tasks = false
+-- No retry timers: an offline boot must settle in one update() so the next op
+-- is not stuck behind a scheduled retry.
+cfg.max_retries = 0
+calls = {}
+cache_files["/tmp/todoist-mock-data/outbox.json"] = nil
+net_down = true
+loadService()
+update()
+local s26 = getState("todoist")
+check("a failed boot marks the snapshot offline", s26 ~= nil and s26.network ~= nil and s26.network.online == false, s26 and s26.network and s26.network.online)
+check("the offline mode is published", s26 ~= nil and s26.network.mode == "queue")
+
+fire("cmd.panel", { seq = 701, op = "task.create", args = {
+	text = "Offline milk", project_id = "p-home", due_string = "tomorrow", labels = { "home" },
+} })
+local ev26 = getState("evt.panel")
+check("an offline create succeeds as queued", ev26 ~= nil and ev26.ok == true and ev26.data ~= nil and ev26.data.queued == true, ev26 and ev26.err and ev26.err.kind)
+s26 = getState("todoist")
+check("a pending row is published", #s26.tasks == 1 and s26.tasks[1].pending == true, #s26.tasks)
+check("the pending row keeps the text", #s26.tasks == 1 and s26.tasks[1].content == "Offline milk")
+check("the pending row keeps the project", #s26.tasks == 1 and s26.tasks[1].project_id == "p-home")
+check("the outbox was written", cache_files["/tmp/todoist-mock-data/outbox.json"] ~= nil)
+check("no write was attempted while offline", countCalls(function(c)
+	return c.method == "POST" and (c.url:find("/tasks", 1, true) ~= nil or c.url:find("/sync", 1, true) ~= nil)
+end) == 0)
+
+clock = clock + 5000
+net_down = false
+update()
+s26 = getState("todoist")
+check("the probe brings the service online", s26.network.online == true, s26.network.err_kind)
+check("the queued create replays through Sync", countCalls(function(c)
+	return c.method == "POST" and c.url:find("/api/v1/sync", 1, true) ~= nil
+end) == 1)
+check("the outbox is empty after the replay", #outbox.load() == 0)
+check("no pending row survives the replay", (function()
+	for _, t in ipairs(getState("todoist").tasks or {}) do
+		if t.pending then
+			return false
+		end
+	end
+	return true
+end)())
+
+-- Queue a complete, then let the next probe replay it.
+net_down = true
+loadService()
+update()
+calls = {}
+fire("cmd.panel", { seq = 702, op = "task.complete", args = { id = "t1" } })
+ev26 = getState("evt.panel")
+check("an offline complete succeeds as queued", ev26 ~= nil and ev26.ok == true and ev26.data ~= nil and ev26.data.queued == true, ev26 and ev26.err and ev26.err.kind)
+check("the complete is queued", #outbox.load() == 1 and outbox.load()[1].op == "complete")
+clock = clock + 5000
+net_down = false
+update()
+check("the queued complete replays", countCalls(function(c)
+	return c.method == "POST" and c.url:find("/tasks/t1/close", 1, true) ~= nil
+end) >= 1)
+check("the outbox is empty after the complete", #outbox.load() == 0)
+
+-- Read-only mode must not queue anything.
+cfg.offline_mode = "read"
+net_down = true
+loadService()
+update()
+calls = {}
+fire("cmd.panel", { seq = 703, op = "task.create", args = { text = "Read only" } })
+ev26 = getState("evt.panel")
+check("read mode does not queue a create", ev26 ~= nil and ev26.ok ~= true)
+check("read mode leaves the outbox empty", #outbox.load() == 0)
+
+-- The panel renders the offline banner (and its Retry action) from the
+-- published network state.
+assert(loadfile(PLUGIN_DIR .. "panel.luau"))()
+onOpen({})
+settlePanel()
+check("the panel shows the offline banner", findButton(function(p)
+	return p.key == "offline-retry"
+end) ~= nil)
+net_down = false
+cfg.offline_mode = "read"
+cache_files["/tmp/todoist-mock-data/outbox.json"] = nil
 end
 
 print(string.format("\n%d passed, %d failed", pass, fail))

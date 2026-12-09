@@ -110,6 +110,16 @@ and draft input text across closes.
   away behind long task lists. Supports expanding multiline text, `Ctrl+Enter` submission,
   and a toggled multiline description field (icon or setting). Todoist parses the text,
   so `buy milk tomorrow p1 #Errands` works as-is.
+- **Offline** — with `offline_mode` set to *Read cached data*, a failed request
+  shows an **Offline — showing data from HH:MM** banner with a Retry button, and
+  the last loaded tasks stay on screen. With *Read and queue changes*, new tasks
+  and completes are accepted anyway: they are written to an on-disk outbox, shown
+  as **Pending sync** rows, and sent automatically when a probe succeeds (5 s,
+  15 s, 60 s, then every 5 min). Nothing is retried blindly: a queued create is
+  replayed through Todoist's Sync endpoint with a client uuid, so a lost response
+  cannot duplicate it, and a queued complete of a task that is already gone counts
+  as done. Edits and deletes are not queued. A rejected write is dropped with a
+  banner rather than retried forever, and the queue is capped at 100 items.
 - **Structured composer** — the four chips under the dock (`#` project, `/`
   section, `@` label, `p` priority) open filterable pickers. Picking anything
   switches the dock from Quick Add to a structured create, which also shows a due
@@ -149,6 +159,7 @@ Settings → Bar. Its checklist glyph toggles the panel.
 | `default_labels` | `string_list` | *(empty)* | Shown as a hint under the panel's Quick Add field. Not appended to the text. |
 | `default_priority` | `select` | `none` | Shown as a hint under the panel's Quick Add field. Not appended to the text. |
 | `apply_defaults` | `bool` | `false` | Pre-select the three defaults above in the structured composer instead of only showing them as hints. |
+| `offline_mode` | `select` | `read` | `off`: ignore connectivity; `read`: banner plus last loaded data; `queue`: also accept and queue creates and completes. |
 | `cache_tasks` | `bool` | `false` | Cache the last loaded tasks to disk so the panel paints before the first request completes. |
 | `reminders_enabled` | `bool` | `false` | Notify before timed due dates and run the overdue digest. |
 | `reminder_lead_minutes` | `int` | `15` | Minutes before a timed due date to notify; `0` means at the due time. |
@@ -185,6 +196,12 @@ Todoist API.
 task/due-date pairs were already announced (mode `600`). It stores task ids and
 timestamps, not titles, and is pruned after 30 days. Turning reminders off stops
 both the polling and the toasts.
+
+**Offline outbox** — `outbox.json` in the same directory (mode `600`) holds the
+creates and completes made while offline, including their text, until they are
+sent. It is removed item by item as they land, or when the plugin refuses an
+item Todoist rejects. Turning `offline_mode` back to *Read cached data* does not
+discard it; it is replayed the next time the connection returns.
 
 **Why a reminder might not fire on time** — a floating due time is scheduled in
 the system's local zone. A due date with a `Z` or a numeric offset is converted

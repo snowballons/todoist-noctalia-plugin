@@ -12,6 +12,8 @@ local cache = require("./lib/cache.luau")
 local dates = require("./lib/dates.luau")
 local reminderEngineModule = require("./lib/reminder_engine.luau")
 local entityOpsModule = require("./lib/entity_ops.luau")
+local outboxModule = require("./lib/outbox.luau")
+local offlineModule = require("./lib/offline.luau")
 
 local SCHEMA = 1
 local WATCHDOG_MS = 30000 -- documented http() has no timeout
@@ -132,6 +134,11 @@ local snapshot = {
 	-- Reminder inputs are kept apart from snapshot.views so the panel's TTL
 	-- logic can never evict them. { tasks, fetched_at }
 	reminders = nil,
+	-- Inferred connectivity (there is no network-state API) plus the number of
+	-- writes waiting in the outbox.
+	network = { online = true, known = false, last_ok_at = nil, last_err_at = nil, err_kind = nil, queued = 0, mode = "read" },
+	-- A queued write the server refused; the panel reports it once.
+	outbox_error = nil,
 	error = nil,
 }
 
@@ -170,10 +177,67 @@ local entityOps = entityOpsModule.new({
 	resolveToken = resolveToken,
 })
 
+-- Offline state and the persisted queue of writes made while offline.
+local net = offlineModule.new(noctalia.nowMs())
+local outboxItems = outboxModule.load()
+
+local function offlineMode()
+	local m = cfg("offline_mode")
+	if m ~= "queue" and m ~= "off" then
+		return "read"
+	end
+	return m
+end
+
+local function canQueue()
+	return offlineMode() == "queue"
+end
+
+local function publishNetwork()
+	local s = net.state()
+	snapshot.network = {
+		online = s.online,
+		known = s.known,
+		last_ok_at = s.last_ok_at,
+		last_err_at = s.last_err_at,
+		err_kind = s.err_kind,
+		queued = #outboxItems,
+		mode = offlineMode(),
+	}
+end
+
+-- Pending creates render above the server rows. They are copies, never part of
+-- snapshot.views, so a refresh can replace a view without leaking a temp task
+-- into the cache.
+local function pendingRows()
+	local rows = {}
+	for _, item in ipairs(outboxItems) do
+		if item.op == "create" then
+			rows[#rows + 1] = outboxModule.pendingTask(item)
+		end
+	end
+	return rows
+end
+
+local function saveOutbox()
+	outboxModule.save(outboxItems)
+	publishNetwork()
+end
+
 local function setActiveView(key)
 	snapshot.view = key
 	local v = snapshot.views[key]
-	snapshot.tasks = (type(v) == "table" and v.tasks) or {}
+	local tasks = (type(v) == "table" and v.tasks) or {}
+	if key ~= "completed" and #outboxItems > 0 then
+		-- Copy before prepending: snapshot.tasks must not alias the view, or a
+		-- sync would leave a temp row behind in the cached view.
+		local merged = pendingRows()
+		for _, t in ipairs(tasks) do
+			merged[#merged + 1] = t
+		end
+		tasks = merged
+	end
+	snapshot.tasks = tasks
 end
 
 local function readDefaults()
@@ -948,6 +1012,28 @@ local function opTaskCreate(args, done)
 			end
 		end
 	end
+	-- Offline queue. The reply is successful on purpose: from the user's point
+	-- of view the task exists, and the panel marks the row as pending. Anything
+	-- that cannot be replayed later (no queue mode, full queue) falls through
+	-- to the ordinary error path.
+	if net.isOffline() and canQueue() then
+		local queued = { content = text, description = note }
+		for k, v in pairs(fields) do
+			queued[k] = v
+		end
+		local item, why = outboxModule.addCreate(outboxItems, queued, noctalia.nowMs())
+		if item ~= nil then
+			saveOutbox()
+			setActiveView(snapshot.view)
+			publish()
+			done({ ok = true, data = { queued = true, uuid = item.uuid } })
+			return
+		end
+		if why == "full" then
+			done({ ok = false, err = { kind = "outbox_full", status = 0, message = "queue full" } })
+			return
+		end
+	end
 
 	-- POST is never retried either way: a lost response may still have created
 	-- the task, so the panel is told the outcome is unknown.
@@ -995,6 +1081,23 @@ local function opTaskComplete(args, done)
 		publish()
 		persist()
 		done({ ok = true, data = { id = id, checked = true, reconciled = reconciled } })
+	end
+
+	if net.isOffline() and canQueue() then
+		local item, why = outboxModule.addComplete(outboxItems, id, noctalia.nowMs())
+		if item ~= nil then
+			saveOutbox()
+			removeWithDescendants(id)
+			refreshCounts()
+			publish()
+			persist()
+			done({ ok = true, data = { id = id, checked = true, queued = true } })
+			return
+		end
+		if why == "full" then
+			done({ ok = false, err = { kind = "outbox_full", status = 0, message = "queue full" } })
+			return
+		end
 	end
 	retryTransient(function(c)
 		api.closeTask(token, id, c)
@@ -1602,6 +1705,117 @@ local function opTasksReopenMany(args, done)
 	step()
 end
 
+-- Swap an optimistic row for the server id Sync reported. Kept for the panel's
+-- current task list and for every cached view the temp id may have reached.
+local function replacePending(uuid, realId)
+	local temp = "tmp-" .. uuid
+	local function fix(list)
+		if type(list) ~= "table" then
+			return
+		end
+		for _, t in ipairs(list) do
+			if t.id == temp then
+				if type(realId) == "string" and realId ~= "" then
+					t.id = realId
+					t.url = "https://app.todoist.com/app/task/" .. realId
+				end
+				t.pending = nil
+				t.uuid = nil
+			end
+		end
+	end
+	fix(snapshot.tasks)
+	for _, v in pairs(snapshot.views) do
+		fix(type(v) == "table" and v.tasks or nil)
+	end
+end
+
+-- One queued item per service turn: the command queue already serialises
+-- requests, and stopping at the first transient failure keeps strict FIFO.
+local function opOutboxDrain(done)
+	local item = outboxModule.first(outboxItems)
+	if item == nil then
+		publishNetwork()
+		done({ ok = true })
+		return
+	end
+	local token = resolveToken()
+	if token == nil then
+		done({ ok = false, err = { kind = "config", status = 0, message = "missing token" } })
+		return
+	end
+	item.attempts = (item.attempts or 0) + 1
+
+	local function landed(realId)
+		replacePending(item.uuid, realId)
+		outboxModule.drop(outboxItems, item.uuid)
+		saveOutbox()
+		setActiveView(snapshot.view)
+		publish()
+		done({ ok = true, data = { uuid = item.uuid, id = realId } })
+		if #outboxItems > 0 then
+			enqueueInternal("outbox.drain", {})
+		end
+	end
+
+	local function refused(r)
+		-- Permanent: keep the rest of the queue moving, and remember the failure
+		-- so the panel can say which write was lost.
+		snapshot.outbox_error = {
+			op = item.op,
+			err = r.err,
+			content = item.args.content,
+		}
+		outboxModule.drop(outboxItems, item.uuid)
+		saveOutbox()
+		setActiveView(snapshot.view)
+		publish()
+		done({ ok = false, err = r.err })
+		if #outboxItems > 0 then
+			enqueueInternal("outbox.drain", {})
+		end
+	end
+
+	if item.op == "create" then
+		api.syncCommands(token, { outboxModule.syncCommand(item) }, function(r)
+			if r.ok then
+				local data = type(r.data) == "table" and r.data or {}
+				local mapping = type(data.temp_id_mapping) == "table" and data.temp_id_mapping or {}
+				landed(type(mapping[item.uuid]) == "string" and mapping[item.uuid] or nil)
+				enqueueInternal("tasks.refetch", {})
+			elseif r.err ~= nil and api.isTransient(r.err.kind) then
+				item.last_error = r.err.kind
+				saveOutbox()
+				done({ ok = false, err = r.err })
+			else
+				refused(r)
+			end
+		end)
+		return
+	end
+
+	-- A queued complete. Closing twice is harmless, and a task already gone is
+	-- the outcome the user asked for, so `not_found` counts as success.
+	local id = item.args.id
+	retryTransient(function(c)
+		api.closeTask(token, id, c)
+	end, function(r)
+		if r.ok then
+			removeWithDescendants(id)
+			refreshCounts()
+			landed(nil)
+		elseif r.err ~= nil and api.isTransient(r.err.kind) then
+			item.last_error = r.err.kind
+			saveOutbox()
+			done({ ok = false, err = r.err })
+		elseif r.err ~= nil and r.err.kind == "not_found" then
+			landed(nil)
+		else
+			refused(r)
+		end
+	end)
+end
+
 local function handleOp(op, args, done)
 	if op == "ping" then
 		opPing(done)
@@ -1639,6 +1853,8 @@ local function handleOp(op, args, done)
 		opTasksCompleteMany(args, done)
 	elseif op == "tasks.reopen_many" then
 		opTasksReopenMany(args, done)
+	elseif op == "outbox.drain" then
+		opOutboxDrain(done)
 	else
 		done({ ok = false, err = { kind = "validation", status = 0, message = "unknown op" } })
 	end
@@ -1700,6 +1916,21 @@ local function enqueue(sender, msg)
 	enqueueJob(sender, msg.seq, msg.op, msg.args)
 end
 
+-- Every request reports its outcome here. A transition back online drains the
+-- outbox; the transition itself is what matters, not each successful request.
+api.onResult = function(r)
+	local wasOnline = snapshot.network.online
+	local wasKnown = snapshot.network.known
+	local cameOnline = net.note(r, noctalia.nowMs())
+	publishNetwork()
+	if snapshot.network.online ~= wasOnline or wasKnown ~= true or cameOnline then
+		publish()
+	end
+	if cameOnline and #outboxItems > 0 then
+		enqueueInternal("outbox.drain", {})
+	end
+end
+
 enqueueInternal = function(op, args)
 	lastSeq.internal = (lastSeq.internal or 0) + 1
 	table.insert(queue, {
@@ -1734,6 +1965,7 @@ do
 		snapshot.view = cached.view or "today"
 		setActiveView(snapshot.view)
 	end
+	publishNetwork()
 	publish()
 end
 
@@ -1748,6 +1980,8 @@ end)
 -- next scheduled refresh.
 function onConfigChanged()
 	readDefaults()
+	publishNetwork()
+	publish()
 	enqueueInternal("tasks.refresh", {})
 end
 
@@ -1769,6 +2003,13 @@ function update()
 			reminderEngine.markRefreshed(now)
 			enqueueInternal("reminders.refresh", {})
 		end
+	end
+
+	-- While offline, probe with the cheapest request the API has; each failure
+	-- pushes the next probe further out (5 s, 15 s, 60 s, 5 min).
+	if net.isOffline() and net.probeDue(now) then
+		net.markProbe(now)
+		enqueueInternal("ping", {})
 	end
 
 	if busy and current ~= nil and now > current.deadline then

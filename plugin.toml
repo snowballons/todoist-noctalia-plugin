@@ -59,6 +59,18 @@ description_key = "settings.apply_defaults.description"
 default = false
 
 [[setting]]
+key = "offline_mode"
+type = "select"
+label_key = "settings.offline_mode.label"
+description_key = "settings.offline_mode.description"
+default = "read"
+options = [
+  { value = "off", label_key = "settings.offline_mode.off" },
+  { value = "read", label_key = "settings.offline_mode.read" },
+  { value = "queue", label_key = "settings.offline_mode.queue" },
+]
+
+[[setting]]
 key = "cache_tasks"
 type = "bool"
 label_key = "settings.cache_tasks.label"

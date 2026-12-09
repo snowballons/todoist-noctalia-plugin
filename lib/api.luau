@@ -50,6 +50,10 @@ function M.priorityFromApi(n)
 end
 
 -- ── error classification (plan §1.3) ────────────────────────────
+-- Set by the service: called once per completed request with the same table
+-- the caller receives.
+M.onResult = nil
+
 function M.classify(status)
 	if status == 401 then
 		return "auth"
@@ -131,6 +135,12 @@ local function send(token, method, path, payload, contentType, cb)
 			return
 		end
 		settled = true
+		-- Single place where every request's outcome can be observed. The
+		-- service uses it to infer connectivity, since the runtime has no
+		-- network-state API.
+		if M.onResult ~= nil then
+			M.onResult(result)
+		end
 		cb(result)
 	end
 

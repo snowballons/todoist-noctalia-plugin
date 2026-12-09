@@ -11,6 +11,7 @@
     "forbidden": "Todoist refused this request.",
     "network": "Could not reach Todoist.",
     "not_found": "Not found.",
+    "outbox_full": "Too many changes are waiting to sync. Reconnect before adding more.",
     "rate_limit": "Too many requests. Try again shortly.",
     "server": "Todoist returned an error.",
     "timeout": "The request timed out.",
@@ -51,6 +52,13 @@
     "cache_tasks": {
       "description": "Stores the last loaded tasks in plain text on this computer so the panel can paint before the first request.",
       "label": "Keep tasks locally"
+    },
+    "offline_mode": {
+      "description": "What the panel does when Todoist cannot be reached. Queue creates tasks and completes locally and sends them when the connection returns; Read only shows the last loaded data.",
+      "label": "When offline",
+      "off": "Ignore",
+      "queue": "Read and queue changes",
+      "read": "Read cached data"
     },
     "daily_digest": {
       "description": "Send one notification a day listing the number of overdue tasks.",
@@ -186,6 +194,14 @@
         "welcome_desc": "Connect your Todoist account to manage tasks, filter priorities, and quick-add tasks without leaving the shell.",
         "welcome_title": "Welcome to Todoist Manager"
       },
+      "offline": {
+        "banner": "Offline - showing data from {time}",
+        "banner_nodata": "Offline - no data loaded yet",
+        "queued": "Saved offline. It will be sent when the connection returns.",
+        "retry": "Retry",
+        "sync_failed": "A saved task could not be sent: {kind}"
+      },
+      "pending": "Pending sync",
       "open_in_todoist": "Open in Todoist",
       "ping": "Check connection",
       "projects": {

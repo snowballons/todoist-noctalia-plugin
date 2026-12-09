@@ -706,16 +706,22 @@ local function taskRow(t, border, depth, orphan)
 	local p = tonumber(t.p) or 4
 	rowItems[#rowItems + 1] = ui.glyph({ name = "flag", size = 14, color = PCOLOR[p] or MUTED })
 	local closed = t.checked == true
-	rowItems[#rowItems + 1] = ui.button({
-		key = "chk" .. tostring(t.id),
-		glyph = closed and "circle-check" or "circle",
-		variant = "ghost",
-		controlSize = "sm",
-		tooltip = noctalia.tr(closed and "ui.panel.reopen" or "ui.panel.complete"),
-		onClick = function()
-			toggleAction(t)
-		end,
-	})
+	if t.pending then
+		-- Queued offline: there is no server id yet, so completing it would
+		-- address a task Todoist has never heard of.
+		rowItems[#rowItems + 1] = ui.glyph({ name = "clock", size = 14, color = MUTED })
+	else
+		rowItems[#rowItems + 1] = ui.button({
+			key = "chk" .. tostring(t.id),
+			glyph = closed and "circle-check" or "circle",
+			variant = "ghost",
+			controlSize = "sm",
+			tooltip = noctalia.tr(closed and "ui.panel.reopen" or "ui.panel.complete"),
+			onClick = function()
+				toggleAction(t)
+			end,
+		})
+	end
 
 	local due = dates.formatDue(t.due)
 	local metaParts = {}
@@ -733,6 +739,9 @@ local function taskRow(t, border, depth, orphan)
 	-- otherwise look like an ordinary task sitting at the wrong level.
 	if orphan then
 		metaParts[#metaParts + 1] = noctalia.tr("ui.panel.subtask")
+	end
+	if t.pending then
+		metaParts[#metaParts + 1] = noctalia.tr("ui.panel.pending")
 	end
 	if hasDescription(t) then
 		local exp = expandedDescId == tostring(t.id)
@@ -757,7 +766,7 @@ local function taskRow(t, border, depth, orphan)
 		variant = "ghost",
 		controlSize = "sm",
 		tooltip = noctalia.tr("ui.panel.subtask"),
-		enabled = not client.busy(),
+		enabled = not client.busy() and not t.pending,
 		onClick = function()
 			toggleSubtask(t)
 		end,
@@ -786,7 +795,7 @@ local function taskRow(t, border, depth, orphan)
 		variant = "ghost",
 		controlSize = "sm",
 		tooltip = noctalia.tr("ui.panel.edit.open"),
-		enabled = not client.busy(),
+		enabled = not client.busy() and not t.pending,
 		onClick = function()
 			openEdit(t)
 		end,
@@ -796,7 +805,7 @@ local function taskRow(t, border, depth, orphan)
 		variant = "ghost",
 		controlSize = "sm",
 		tooltip = noctalia.tr("ui.panel.delete.tooltip"),
-		enabled = not client.busy(),
+		enabled = not client.busy() and not t.pending,
 		onClick = function()
 			requestDelete(t)
 		end,
@@ -1690,10 +1699,43 @@ local function selectBar()
 	})
 end
 
+local function clockOf(ms)
+	if type(ms) ~= "number" then
+		return nil
+	end
+	local ok, text = pcall(os.date, "%H:%M", math.floor(ms / 1000))
+	return ok and text or nil
+end
+
 local function footer()
 	-- Resolve the status/error banner (shared by all modes).
 	local banner = nil
-	if snap.error then
+	local network = snap.network
+	if network ~= nil and network.online == false and network.mode ~= "off" then
+		local at = clockOf(network.last_ok_at or snap.fetched_at)
+		local text = at and noctalia.tr("ui.panel.offline.banner", { time = at })
+			or noctalia.tr("ui.panel.offline.banner_nodata")
+		banner = ui.row({ key = "offline-banner", gap = 6, align = "center" }, {
+			ui.label({ text = text, color = "#f5a524", flexGrow = 1, maxLines = 2 }),
+			ui.button({
+				key = "offline-retry",
+				text = noctalia.tr("ui.panel.offline.retry"),
+				variant = "ghost",
+				controlSize = "sm",
+				onClick = function()
+					if client.send("ping", {}) then
+						render()
+					end
+				end,
+			}),
+		})
+	elseif snap.outbox_error then
+		banner = ui.label({
+			text = noctalia.tr("ui.panel.offline.sync_failed", { kind = errText(snap.outbox_error.err) }),
+			color = DANGER,
+			maxLines = 2,
+		})
+	elseif snap.error then
 		banner = ui.label({
 			text = errText(snap.error),
 			color = (snap.error.kind == "auth") and DANGER or MUTED,
@@ -1836,7 +1878,12 @@ noctalia.state.watch("evt.panel", function(msg)
 	elseif op == "task.create" then
 		if msg.ok then
 			snap.error = nil
-			setStatus("ok", noctalia.tr("ui.panel.quick.sent"))
+			snap.outbox_error = nil
+			if type(msg.data) == "table" and msg.data.queued then
+				setStatus("warn", noctalia.tr("ui.panel.offline.queued"))
+			else
+				setStatus("ok", noctalia.tr("ui.panel.quick.sent"))
+			end
 			noctalia.notify(noctalia.tr("notify.created"))
 		elseif msg.unknown_outcome then
 			setStatus("warn", noctalia.tr("err.unknown_outcome"))
@@ -1849,7 +1896,13 @@ noctalia.state.watch("evt.panel", function(msg)
 	elseif op == "task.complete" or op == "task.reopen" or op == "task.delete" then
 		if msg.ok then
 			snap.error = nil
-			statusKind, statusText = nil, nil
+			if type(msg.data) == "table" and msg.data.queued then
+				-- Nothing to undo: the close has not reached Todoist yet.
+				undo = nil
+				setStatus("warn", noctalia.tr("ui.panel.offline.queued"))
+			else
+				statusKind, statusText = nil, nil
+			end
 		elseif msg.unknown_outcome then
 			-- The mutation may or may not have landed: re-read rather than
 			-- retry, so we never close or reopen a task twice.
