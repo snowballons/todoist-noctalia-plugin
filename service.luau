@@ -337,7 +337,12 @@ end
 
 -- ── retry ───────────────────────────────────────────────────────
 local function delay(ms, fn)
-	retryTimers[#retryTimers + 1] = { at = noctalia.nowMs() + ms, fn = fn }
+	local job = current
+	local at = noctalia.nowMs() + ms
+	if job ~= nil and not job.settled then
+		job.deadline = math.max(job.deadline, at + WATCHDOG_MS)
+	end
+	retryTimers[#retryTimers + 1] = { at = at, job = job, fn = fn }
 end
 
 -- Reads and idempotent mutations (update/move/close/reopen/delete) may be
@@ -345,7 +350,11 @@ end
 -- second task. Create stays single-shot and reconciles instead.
 local function retryTransient(fn, cb, attempt)
 	attempt = attempt or 0
+	local job = current
 	fn(function(r)
+		if job ~= nil and job.settled then
+			return
+		end
 		local kind = r.err and r.err.kind
 		if r.ok or not api.isTransient(kind) or attempt >= maxRetries() then
 			cb(r)
@@ -354,6 +363,9 @@ local function retryTransient(fn, cb, attempt)
 			-- headers so the Retry-After value is not readable.
 			local ms = (kind == "rate_limit") and RATE_LIMIT_DELAY_MS or RETRY_DELAY_MS
 			delay(ms, function()
+				if job ~= nil and job.settled then
+					return
+				end
 				retryTransient(fn, cb, attempt + 1)
 			end)
 		end
@@ -525,14 +537,21 @@ end
 
 -- Sequential runner: stops at the first failure.
 local function chain(steps, done)
+	local job = current
 	local i = 0
 	local function next_()
+		if job ~= nil and job.settled then
+			return
+		end
 		i = i + 1
 		if i > #steps then
 			done(nil)
 			return
 		end
 		steps[i](function(ok, err)
+			if job ~= nil and job.settled then
+				return
+			end
 			if not ok then
 				done(err)
 				return
@@ -1526,9 +1545,13 @@ end
 -- Used only when Sync itself refuses the request: the REST close is the proven
 -- path, just one task at a time.
 local function closeSequentially(token, ids, cb)
+	local job = current
 	local completed, failed = {}, {}
 	local i = 0
 	local function step()
+		if job ~= nil and job.settled then
+			return
+		end
 		i = i + 1
 		if i > #ids then
 			cb({ ok = true, completed = completed, failed = failed })
@@ -1668,9 +1691,13 @@ local function opTasksReopenMany(args, done)
 		done({ ok = false, err = { kind = "config", status = 0, message = "missing token" } })
 		return
 	end
+	local job = current
 	local completed, failed = {}, {}
 	local i = 0
 	local function step()
+		if job ~= nil and job.settled then
+			return
+		end
 		i = i + 1
 		if i > #order then
 			for _, id in ipairs(completed) do
@@ -1919,6 +1946,9 @@ end
 -- Every request reports its outcome here. A transition back online drains the
 -- outbox; the transition itself is what matters, not each successful request.
 api.onResult = function(r)
+	if current ~= nil and not current.settled then
+		current.deadline = math.max(current.deadline, noctalia.nowMs() + WATCHDOG_MS)
+	end
 	local wasOnline = snapshot.network.online
 	local wasKnown = snapshot.network.known
 	local cameOnline = net.note(r, noctalia.nowMs())
@@ -2013,13 +2043,19 @@ function update()
 	end
 
 	if busy and current ~= nil and now > current.deadline then
+		if snapshot.loading then
+			snapshot.loading = false
+			publish()
+		end
 		finishJob(current, { ok = false, err = { kind = "timeout", status = 0, message = "deadline" } })
 	end
 
 	for i = #retryTimers, 1, -1 do
 		if retryTimers[i].at <= now then
 			local t = table.remove(retryTimers, i)
-			t.fn()
+			if t.job == nil or not t.job.settled then
+				t.fn()
+			end
 		end
 	end
 
