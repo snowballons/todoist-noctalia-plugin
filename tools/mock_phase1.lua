@@ -2518,7 +2518,7 @@ if subBtn then
 	subBtn.props.onClick()
 end
 local subInput = findInput(function(p)
-	return p.placeholder == "ui.panel.subtask.placeholder"
+	return p.placeholder == "ui.panel.subtask_placeholder"
 end)
 check("the add-child composer opens inline", subInput ~= nil)
 state_store["cmd.panel"] = nil

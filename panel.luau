@@ -838,7 +838,7 @@ local function subtaskComposer(parent)
 		ui.input({
 			key = "subin" .. tostring(subtaskKey),
 			value = "",
-			placeholder = noctalia.tr("ui.panel.subtask.placeholder"),
+			placeholder = noctalia.tr("ui.panel.subtask_placeholder"),
 			flexGrow = 1,
 			controlSize = "sm",
 			focus = true,
