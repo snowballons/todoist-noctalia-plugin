@@ -155,8 +155,8 @@ local function send(token, method, path, payload, contentType, cb)
 		if status >= 200 and status < 300 then
 			local data = nil
 			if status ~= 204 and res.body ~= nil and res.body ~= "" then
-				local decoded = noctalia.json.decode(res.body)
-				if decoded == nil then
+				local ok, decoded = pcall(noctalia.json.decode, res.body)
+				if not ok or decoded == nil then
 					finish({ ok = false, status = status, err = { kind = "server", status = status, message = "bad json" } })
 					return
 				end
@@ -413,8 +413,12 @@ function M.searchTasks(token, query, cb)
 	getAll(token, "/tasks/filter", { query = "search: " .. term }, cb)
 end
 
+local function taskPath(id, suffix)
+	return "/tasks/" .. noctalia.string.urlEncode(tostring(id)) .. (suffix or "")
+end
+
 function M.getTask(token, id, cb)
-	M.request(token, "GET", "/tasks/" .. tostring(id), nil, cb)
+	M.request(token, "GET", taskPath(id), nil, cb)
 end
 
 -- Partial update; returns the full updated task object (200, not 204).
@@ -424,7 +428,7 @@ function M.updateTask(token, id, changes, cb)
 		cb(invalid("updateTask: no supported fields (content, description, priority, due_string, due_date, due_datetime, labels)"))
 		return
 	end
-	M.request(token, "POST", "/tasks/" .. tostring(id), body, cb)
+	M.request(token, "POST", taskPath(id), body, cb)
 end
 
 -- Move to a project and/or section; at least one is required ({} is a 400).
@@ -442,24 +446,24 @@ function M.moveTask(token, id, projectId, sectionId, cb)
 		cb(invalid("moveTask requires a project_id or section_id"))
 		return
 	end
-	M.request(token, "POST", "/tasks/" .. tostring(id) .. "/move", body, cb)
+	M.request(token, "POST", taskPath(id, "/move"), body, cb)
 end
 
 -- Close / reopen answer 204 with no body. A closed task stays readable:
 -- GET /tasks/{id} returns it with checked=true and completed_at set.
 function M.closeTask(token, id, cb)
-	M.request(token, "POST", "/tasks/" .. tostring(id) .. "/close", nil, cb)
+	M.request(token, "POST", taskPath(id, "/close"), nil, cb)
 end
 
 function M.reopenTask(token, id, cb)
-	M.request(token, "POST", "/tasks/" .. tostring(id) .. "/reopen", nil, cb)
+	M.request(token, "POST", taskPath(id, "/reopen"), nil, cb)
 end
 
 -- Delete answers 204; a later GET /tasks/{id} is 404. This wrapper does NOT
 -- fold 404 into success — the service decides that, because for delete a 404
 -- means the task is already gone (success for the user's intent).
 function M.deleteTask(token, id, cb)
-	M.request(token, "DELETE", "/tasks/" .. tostring(id), nil, cb)
+	M.request(token, "DELETE", taskPath(id), nil, cb)
 end
 
 -- ── entity creation ───────────────────────────────────────────
@@ -536,8 +540,8 @@ function M.errorMessage(body)
 	if type(body) ~= "string" or body == "" then
 		return nil
 	end
-	local decoded = noctalia.json.decode(body)
-	if type(decoded) == "table" and type(decoded.error) == "string" and decoded.error ~= "" then
+	local ok, decoded = pcall(noctalia.json.decode, body)
+	if ok and type(decoded) == "table" and type(decoded.error) == "string" and decoded.error ~= "" then
 		return decoded.error
 	end
 	return nil
