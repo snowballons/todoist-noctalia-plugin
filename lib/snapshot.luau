@@ -4,16 +4,33 @@
 -- formatting error messages across panel, launcher, and service.
 local M = {}
 
+local projectIndexCache = setmetatable({}, { __mode = "k" })
+
+local function projectIndex(projects)
+	if type(projects) ~= "table" then
+		return nil
+	end
+	local count = #projects
+	local cached = projectIndexCache[projects]
+	if cached ~= nil and cached.count == count then
+		return cached.byId
+	end
+	local byId = {}
+	for _, p in ipairs(projects) do
+		if type(p) == "table" and p.id ~= nil then
+			byId[p.id] = p.name
+		end
+	end
+	projectIndexCache[projects] = { count = count, byId = byId }
+	return byId
+end
+
 function M.projectName(snap, id)
 	if type(snap) ~= "table" or id == nil then
 		return nil
 	end
-	for _, p in ipairs(snap.projects or {}) do
-		if p.id == id then
-			return p.name
-		end
-	end
-	return nil
+	local byId = projectIndex(snap.projects)
+	return byId and byId[id] or nil
 end
 
 -- Every task the service has cached, de-duplicated across views (excluding
