@@ -1024,6 +1024,13 @@ local function taskTree(tasks)
 	return roots, children, byId
 end
 
+local function renderTaskOrConfirm(t, depth, childCount, orphan)
+	if confirmDeleteId ~= nil and tostring(t.id) == confirmDeleteId then
+		return confirmRow(t)
+	end
+	return taskItem(t, depth, childCount, orphan)
+end
+
 local function taskList()
 	local tasks = snap.tasks or {}
 	local rows = {}
@@ -1050,7 +1057,7 @@ local function taskList()
 			elseif mode == "select" then
 				rows[#rows + 1] = selectRow(t, depth)
 			else
-				rows[#rows + 1] = taskItem(t, depth, kids ~= nil and #kids or 0, orphan)
+				rows[#rows + 1] = renderTaskOrConfirm(t, depth, kids ~= nil and #kids or 0, orphan)
 			end
 			-- Deep nesting is bounded: past three levels the indent costs more
 			-- than the hierarchy tells the reader.
@@ -1628,7 +1635,7 @@ local function searchView()
 
 	local rows = {}
 	for _, t in ipairs(list) do
-		rows[#rows + 1] = taskItem(t)
+		rows[#rows + 1] = renderTaskOrConfirm(t)
 	end
 
 	return ui.column({ gap = 8, flexGrow = 1 }, {
