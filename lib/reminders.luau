@@ -11,6 +11,7 @@
 -- The ledger lives in pluginDataDir()/reminders.json, like the task cache, and
 -- holds task titles only indirectly (the keys are ids), so it is chmod 600.
 local dates = require("./dates.luau")
+local storage = require("./storage.luau")
 
 local M = {}
 
@@ -20,30 +21,13 @@ M.SCHEMA = 1
 M.TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 local FILE = "reminders.json"
-local TMP = "reminders.json.tmp"
-
-local function filePath(name)
-	local dir = noctalia.pluginDataDir()
-	if type(dir) ~= "string" or dir == "" then
-		return nil
-	end
-	return dir .. "/" .. name
-end
 
 -- ── ledger persistence ──────────────────────────────────────────
 -- Stored as an array (not a map) so the file survives any encoder that drops
 -- non-string keys. load() rebuilds the key -> entry map.
 function M.load()
-	local path = filePath(FILE)
-	if path == nil or not noctalia.fileExists(path) then
-		return {}
-	end
-	local raw = noctalia.readFile(path)
-	if type(raw) ~= "string" or raw == "" then
-		return {}
-	end
-	local data = noctalia.json.decode(raw)
-	if type(data) ~= "table" or data.schema ~= M.SCHEMA or type(data.entries) ~= "table" then
+	local data = storage.loadJson(FILE, M.SCHEMA)
+	if data == nil or type(data.entries) ~= "table" then
 		return {}
 	end
 	local map = {}
@@ -56,9 +40,7 @@ function M.load()
 end
 
 function M.save(map)
-	local path = filePath(FILE)
-	local tmp = filePath(TMP)
-	if path == nil or tmp == nil or type(map) ~= "table" then
+	if type(map) ~= "table" then
 		return false
 	end
 	local keys = {}
@@ -75,18 +57,7 @@ function M.save(map)
 			snoozed_until = e.snoozed_until,
 		}
 	end
-	local encoded = noctalia.json.encode({ schema = M.SCHEMA, entries = entries })
-	if type(encoded) ~= "string" then
-		return false
-	end
-	if not noctalia.writeFile(tmp, encoded) then
-		return false
-	end
-	if not noctalia.renameFile(tmp, path) then
-		return false
-	end
-	noctalia.runAsync({ "chmod", "600", path })
-	return true
+	return storage.saveJson(FILE, { schema = M.SCHEMA, entries = entries })
 end
 
 -- Drop entries that can no longer fire and are older than the retention

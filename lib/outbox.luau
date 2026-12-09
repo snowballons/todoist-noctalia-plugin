@@ -13,6 +13,8 @@
 --
 -- The file lives in pluginDataDir() (survives updates) and holds task titles,
 -- so it is written 600 like the task cache.
+local storage = require("./storage.luau")
+
 local M = {}
 
 M.SCHEMA = 1
@@ -21,16 +23,7 @@ M.SCHEMA = 1
 M.MAX_ITEMS = 100
 
 local FILE = "outbox.json"
-local TMP = "outbox.json.tmp"
 local seq = 0
-
-local function filePath(name)
-	local dir = noctalia.pluginDataDir()
-	if type(dir) ~= "string" or dir == "" then
-		return nil
-	end
-	return dir .. "/" .. name
-end
 
 -- ── identity ────────────────────────────────────────────────────
 function M.newId(now)
@@ -43,16 +36,8 @@ end
 -- Stored as an array so the file survives any encoder that drops non-string
 -- keys; the uuid is inside each item, not used as a table key.
 function M.load()
-	local path = filePath(FILE)
-	if path == nil or not noctalia.fileExists(path) then
-		return {}
-	end
-	local raw = noctalia.readFile(path)
-	if type(raw) ~= "string" or raw == "" then
-		return {}
-	end
-	local data = noctalia.json.decode(raw)
-	if type(data) ~= "table" or data.schema ~= M.SCHEMA or type(data.items) ~= "table" then
+	local data = storage.loadJson(FILE, M.SCHEMA)
+	if data == nil or type(data.items) ~= "table" then
 		return {}
 	end
 	local items = {}
@@ -73,23 +58,10 @@ function M.load()
 end
 
 function M.save(items)
-	local path = filePath(FILE)
-	local tmp = filePath(TMP)
-	if path == nil or tmp == nil or type(items) ~= "table" then
+	if type(items) ~= "table" then
 		return false
 	end
-	local encoded = noctalia.json.encode({ schema = M.SCHEMA, items = items })
-	if type(encoded) ~= "string" then
-		return false
-	end
-	if not noctalia.writeFile(tmp, encoded) then
-		return false
-	end
-	if not noctalia.renameFile(tmp, path) then
-		return false
-	end
-	noctalia.runAsync({ "chmod", "600", path })
-	return true
+	return storage.saveJson(FILE, { schema = M.SCHEMA, items = items })
 end
 
 -- ── queue operations ────────────────────────────────────────────
