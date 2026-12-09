@@ -1,15 +1,14 @@
 --!nonstrict
--- service.luau (Phase 1)
+-- service.luau
 -- The only entry that talks to Todoist. Owns the token, the command queue
 -- (one request in flight, FIFO) and the published snapshot that the panel,
 -- launcher and widget read.
---
--- Phase 1 is read-only plus quick capture: refresh views, serve cached views
--- to the UI, and POST natural-language text to Todoist Quick Add. No edit,
--- complete or delete yet.
 local api = require("./lib/api.luau")
 local cache = require("./lib/cache.luau")
-local dates = require("./lib/dates.luau")
+local tokenLib = require("./lib/token.luau")
+local reconcile = require("./lib/reconcile.luau")
+local snapshotLib = require("./lib/snapshot.luau")
+local batchOpsModule = require("./lib/batch_ops.luau")
 local reminderEngineModule = require("./lib/reminder_engine.luau")
 local entityOpsModule = require("./lib/entity_ops.luau")
 local outboxModule = require("./lib/outbox.luau")
@@ -43,59 +42,8 @@ local function maxRetries()
 	return math.floor(n)
 end
 
--- ── token ───────────────────────────────────────────────────────
--- Order: TODOIST_API_TOKEN -> token_file -> token setting (Lunatask order).
--- Never logged, never published, never written to the cache file.
---
--- A token file is often just the token, but saving the whole environment line
--- ("TODOIST_API_TOKEN = xxx", "export TODOIST_API_TOKEN=xxx") is common enough
--- to unwrap: the first non-comment line wins, an optional "export " and an
--- optional NAME= prefix are stripped, and one layer of quotes is removed.
-local function parseTokenText(raw)
-	if type(raw) ~= "string" then
-		return nil
-	end
-	for line in raw:gmatch("[^\r\n]+") do
-		local t = noctalia.string.trim(line)
-		if t ~= "" and t:sub(1, 1) ~= "#" then
-			t = t:gsub("^export%s+", "")
-			local value = t:match("^[A-Za-z_][A-Za-z0-9_]*%s*=%s*(.+)$")
-			if value ~= nil then
-				t = value
-			end
-			t = t:gsub('^"%s*(.*)%s*"$', "%1")
-			t = t:gsub("^'%s*(.*)%s*'$", "%1")
-			t = noctalia.string.trim(t)
-			if t ~= "" then
-				return t
-			end
-		end
-	end
-	return nil
-end
-
-local function readTokenFile(path)
-	if type(path) ~= "string" or noctalia.string.trim(path) == "" then
-		return nil
-	end
-	local raw = noctalia.readFile(noctalia.expandPath(noctalia.string.trim(path)))
-	return parseTokenText(raw)
-end
-
 local function resolveToken()
-	local env = noctalia.getenv("TODOIST_API_TOKEN")
-	if type(env) == "string" and noctalia.string.trim(env) ~= "" then
-		return noctalia.string.trim(env), "env"
-	end
-	local fromFile = readTokenFile(cfg("token_file"))
-	if fromFile then
-		return fromFile, "file"
-	end
-	local s = cfg("token")
-	if type(s) == "string" and noctalia.string.trim(s) ~= "" then
-		return noctalia.string.trim(s), "setting"
-	end
-	return nil, nil
+	return tokenLib.resolve(cfg)
 end
 
 -- ── data dir hardening ──────────────────────────────────────────
@@ -147,12 +95,7 @@ local function publish()
 end
 
 local function projectNameOf(id)
-	for _, p in ipairs(snapshot.projects or {}) do
-		if p.id == id then
-			return p.name
-		end
-	end
-	return nil
+	return snapshotLib.projectName(snapshot, id)
 end
 
 -- The engine owns the ledger and the notification policy; the service only
@@ -249,67 +192,10 @@ local function readDefaults()
 end
 
 -- ── normalization ───────────────────────────────────────────────
-local function normTask(t)
-	return {
-		id = t.id,
-		content = t.content or "",
-		description = t.description,
-		project_id = t.project_id,
-		section_id = t.section_id,
-		parent_id = t.parent_id,
-		labels = t.labels or {},
-		priority = t.priority, -- raw API 1..4 (4 = very urgent)
-		p = api.priorityFromApi(t.priority), -- client 1..4 (1 highest)
-		due = t.due,
-		deadline = t.deadline,
-		checked = t.checked == true,
-		added_at = t.added_at,
-		child_order = t.child_order,
-		url = "https://app.todoist.com/app/task/" .. tostring(t.id),
-	}
-end
-
-local function normProject(p)
-	return {
-		id = p.id,
-		name = p.name or "",
-		color = p.color,
-		parent_id = p.parent_id,
-		inbox = p.inbox_project == true,
-		shared = p.is_shared == true or p.shared == true,
-		child_order = p.child_order,
-	}
-end
-
-local function sortTasks(items)
-	table.sort(items, function(a, b)
-		local ka = dates.dueSortKey(a.due)
-		local kb = dates.dueSortKey(b.due)
-		if ka ~= kb then
-			return ka < kb
-		end
-		local pa = a.p or 5
-		local pb = b.p or 5
-		if pa ~= pb then
-			return pa < pb
-		end
-		return (a.child_order or 0) < (b.child_order or 0)
-	end)
-end
-
-local function findInboxId(projects)
-	for _, p in ipairs(projects) do
-		if p.inbox then
-			return p.id
-		end
-	end
-	for _, p in ipairs(projects) do
-		if string.lower(p.name) == "inbox" then
-			return p.id
-		end
-	end
-	return nil
-end
+local normTask = reconcile.normTask
+local normProject = reconcile.normProject
+local sortTasks = reconcile.sortTasks
+local findInboxId = reconcile.findInboxId
 
 -- ── queue ───────────────────────────────────────────────────────
 local queue = {}
@@ -713,15 +599,6 @@ local function fetchOne(view, projectId, force, done)
 		return
 	end
 
-	local existing = snapshot.views[key]
-	if not force and type(existing) == "table" and existing.fetched_at
-		and (noctalia.nowMs() - existing.fetched_at) < VIEW_TTL_MS then
-		setActiveView(key)
-		publish()
-		done({ ok = true })
-		return
-	end
-
 	if view == "inbox" and snapshot.inbox_project_id == nil and #snapshot.projects == 0 then
 		-- need projects before the inbox id is known
 		fetchProjects(token, function(ok, err)
@@ -758,143 +635,24 @@ local function fetchOne(view, projectId, force, done)
 end
 
 -- ── local reconcile ─────────────────────────────────────────────
--- A completed task leaves every view we hold: the filter views because it no
--- longer matches them, and the project/inbox views because the panel lists
--- actionable work only. Reopening is the reverse, but a filter view cannot be
--- recomputed locally, so the caller re-fetches instead of guessing.
-
-local function dropFromView(v, id)
-	local kept, hit = {}, false
-	for _, t in ipairs(v.tasks) do
-		if t.id == id then
-			hit = true
-		else
-			kept[#kept + 1] = t
-		end
-	end
-	if hit then
-		v.tasks = kept
-		v.count = #kept
-	end
-	return hit
-end
-
 local function removeFromViews(id)
-	local any = false
-	for _, v in pairs(snapshot.views) do
-		if type(v) == "table" and type(v.tasks) == "table" then
-			if dropFromView(v, id) then
-				any = true
-			end
-		end
-	end
-	-- The view arrays were replaced, so re-point the published active list;
-	-- otherwise the panel keeps rendering the removed task.
-	if any then
-		setActiveView(snapshot.view)
-	end
-	return any
+	return reconcile.removeFromViews(snapshot, setActiveView, id)
 end
 
--- Swap a task for the object the server just returned. The row keeps its
--- position inside each view, so no re-sort and no membership guess.
 local function replaceInViews(t)
-	local any = false
-	for _, v in pairs(snapshot.views) do
-		if type(v) == "table" and type(v.tasks) == "table" then
-			for i, cur in ipairs(v.tasks) do
-				if cur.id == t.id then
-					v.tasks[i] = t
-					any = true
-				end
-			end
-		end
-	end
-	if any then
-		setActiveView(snapshot.view)
-	end
-	return any
+	return reconcile.replaceInViews(snapshot, setActiveView, t)
 end
 
--- After a move, a task no longer belongs to the cached view of any other
--- project (or to inbox). Filter views and the destination are left alone.
 local function dropFromForeignProjectViews(id, pid)
-	local any = false
-	for key, v in pairs(snapshot.views) do
-		if type(v) == "table" and type(v.tasks) == "table" then
-			local owner = key:match("^project:(.+)$")
-			if key == "inbox" then
-				owner = snapshot.inbox_project_id
-			end
-			if owner ~= nil and owner ~= pid and dropFromView(v, id) then
-				any = true
-			end
-		end
-	end
-	if any then
-		setActiveView(snapshot.view)
-	end
+	reconcile.dropFromForeignProjectViews(snapshot, setActiveView, id, pid)
 end
 
--- A completed or deleted task must also leave the search results, which live
--- outside snapshot.views (they are not persisted, so they are not in the
--- removeFromViews sweep).
-local function dropFromSearch(id)
-	local s = snapshot.search
-	if type(s) ~= "table" or type(s.tasks) ~= "table" then
-		return
-	end
-	for i = #s.tasks, 1, -1 do
-		if s.tasks[i].id == id then
-			table.remove(s.tasks, i)
-		end
-	end
-	s.count = #s.tasks
-end
-
--- Todoist completes or deletes a task together with its sub-tasks, so the
--- local cache has to drop the descendants too or their rows would linger until
--- the next refresh. Ids are matched through parent_id over every held view.
 local function removeWithDescendants(id)
-	local doomed = { [id] = true }
-	local changed = true
-	while changed do
-		changed = false
-		for _, v in pairs(snapshot.views) do
-			local list = type(v) == "table" and v.tasks or nil
-			if type(list) == "table" then
-				for _, t in ipairs(list) do
-					local pid = t.parent_id ~= nil and tostring(t.parent_id) or nil
-					local tid = tostring(t.id)
-					if pid ~= nil and doomed[pid] and not doomed[tid] then
-						doomed[tid] = true
-						changed = true
-					end
-				end
-			end
-		end
-	end
-	for victim in pairs(doomed) do
-		removeFromViews(victim)
-		dropFromSearch(victim)
-	end
+	reconcile.removeWithDescendants(snapshot, setActiveView, id)
 end
 
 local function patchInViews(id, patch)
-	local any = false
-	for _, v in pairs(snapshot.views) do
-		if type(v) == "table" and type(v.tasks) == "table" then
-			for _, t in ipairs(v.tasks) do
-				if t.id == id then
-					for k, val in pairs(patch) do
-						t[k] = val
-					end
-					any = true
-				end
-			end
-		end
-	end
-	return any
+	return reconcile.patchInViews(snapshot, id, patch)
 end
 
 -- Re-fetch whatever the panel is showing: a filter view, inbox, or the
@@ -1486,275 +1244,26 @@ local function opTaskMove(args, done)
 	end)
 end
 
--- ── batch completion ───────────────────────────────────────────
--- Todoist has no bulk REST endpoint, but one Sync request carries up to 100
--- commands. Closing the same 100 tasks over REST would be 100 requests, so the
--- batch path is both faster and cheaper against the write limit.
-local SYNC_MAX_COMMANDS = 100
-local uuidSeq = 0
+local batchOps = batchOpsModule.new({
+	resolveToken = resolveToken,
+	retryTransient = retryTransient,
+	currentJob = function()
+		return current
+	end,
+	getSnapshot = function()
+		return snapshot
+	end,
+	setActiveView = setActiveView,
+	refreshCounts = refreshCounts,
+	publish = publish,
+	persist = persist,
+	enqueueInternal = function(op, args)
+		enqueueInternal(op, args)
+	end,
+})
 
-local function commandUuid(id)
-	uuidSeq = uuidSeq + 1
-	return string.format("%d-%d-%s", noctalia.nowMs(), uuidSeq, tostring(id))
-end
-
--- cb({ ok = true, completed = { id }, failed = { { id, err } } }) or
--- cb({ ok = false, err }) when the request itself failed.
-local function syncCloseBatch(token, ids, cb)
-	local commands, byUuid = {}, {}
-	for _, id in ipairs(ids) do
-		local uuid = commandUuid(id)
-		byUuid[uuid] = id
-		commands[#commands + 1] = { type = "item_close", uuid = uuid, args = { id = id } }
-	end
-	-- Retrying reuses the same uuids, so a lost response cannot advance a
-	-- recurring task twice.
-	retryTransient(function(c)
-		api.syncCommands(token, commands, c)
-	end, function(r)
-		if not r.ok then
-			cb({ ok = false, err = r.err })
-			return
-		end
-		local statuses = {}
-		if type(r.data) == "table" and type(r.data.sync_status) == "table" then
-			statuses = r.data.sync_status
-		end
-		local completed, failed = {}, {}
-		for _, cmd in ipairs(commands) do
-			local st = statuses[cmd.uuid]
-			-- Only the literal "ok" is a success. A command the server did not
-			-- answer for must not be reported as completed.
-			if st == "ok" then
-				completed[#completed + 1] = byUuid[cmd.uuid]
-			else
-				local message = "no sync status"
-				if type(st) == "table" then
-					message = tostring(st.error or st.error_tag or message)
-			end
-				failed[#failed + 1] = {
-					id = byUuid[cmd.uuid],
-					err = { kind = "server", status = 0, message = message },
-				}
-			end
-		end
-		cb({ ok = true, completed = completed, failed = failed })
-	end)
-end
-
--- Used only when Sync itself refuses the request: the REST close is the proven
--- path, just one task at a time.
-local function closeSequentially(token, ids, cb)
-	local job = current
-	local completed, failed = {}, {}
-	local i = 0
-	local function step()
-		if job ~= nil and job.settled then
-			return
-		end
-		i = i + 1
-		if i > #ids then
-			cb({ ok = true, completed = completed, failed = failed })
-			return
-		end
-		local id = ids[i]
-		retryTransient(function(c)
-			api.closeTask(token, id, c)
-		end, function(r)
-			if r.ok then
-				completed[#completed + 1] = id
-			else
-				failed[#failed + 1] = { id = id, err = r.err }
-			end
-			step()
-		end)
-	end
-	step()
-end
-
-local function cleanIds(list)
-	local order, seen = {}, {}
-	if type(list) ~= "table" then
-		return order
-	end
-	for _, v in ipairs(list) do
-		local id = tostring(v)
-		if id ~= "" and not seen[id] then
-			seen[id] = true
-			order[#order + 1] = id
-		end
-	end
-	return order
-end
-
-local function opTasksCompleteMany(args, done)
-	local order = cleanIds(args and args.ids)
-	if #order == 0 then
-		done({ ok = false, err = { kind = "validation", status = 0, message = "ids" } })
-		return
-	end
-	local token = resolveToken()
-	if token == nil then
-		done({ ok = false, err = { kind = "config", status = 0, message = "missing token" } })
-		return
-	end
-
-	local completed, failed = {}, {}
-	local unknown, lastErr = false, nil
-
-	local function finish()
-		-- Only the confirmed successes leave the views; a batch whose outcome is
-		-- unknown stays visible so nothing silently disappears.
-		for _, id in ipairs(completed) do
-			removeWithDescendants(id)
-		end
-		refreshCounts()
-		publish()
-		persist()
-		done({
-			ok = #failed == 0 and not unknown,
-			unknown_outcome = unknown,
-			err = (unknown and lastErr) or (failed[1] and failed[1].err) or nil,
-			data = { completed = completed, failed = failed, count = #completed },
-		})
-	end
-
-	local function runChunk(from)
-		if from > #order then
-			finish()
-			return
-		end
-		local chunk = {}
-		local last = math.min(from + SYNC_MAX_COMMANDS - 1, #order)
-		for i = from, last do
-			chunk[#chunk + 1] = order[i]
-		end
-		syncCloseBatch(token, chunk, function(res)
-			if res.ok then
-				for _, id in ipairs(res.completed) do
-					completed[#completed + 1] = id
-				end
-				for _, f in ipairs(res.failed) do
-					failed[#failed + 1] = f
-				end
-				runChunk(last + 1)
-				return
-			end
-			local kind = res.err and res.err.kind
-			if kind == "auth" or kind == "rate_limit" then
-				-- The batch never ran: report a plain failure, not an unknown outcome.
-				for _, id in ipairs(chunk) do
-					failed[#failed + 1] = { id = id, err = res.err }
-				end
-				runChunk(last + 1)
-				return
-			end
-			if kind == "validation" or kind == "not_found" or kind == "forbidden" then
-				-- The Sync endpoint itself refused the request (not a per-task
-				-- error), so fall back rather than fail the whole selection.
-				closeSequentially(token, chunk, function(res2)
-					for _, id in ipairs(res2.completed) do
-						completed[#completed + 1] = id
-					end
-					for _, f in ipairs(res2.failed) do
-						failed[#failed + 1] = f
-					end
-					runChunk(last + 1)
-				end)
-				return
-			end
-			-- Transport gave up: the closes may or may not have landed, so the
-			-- honest answer is "unknown", not "failed".
-			unknown = true
-			lastErr = res.err
-			for _, id in ipairs(chunk) do
-				failed[#failed + 1] = { id = id, err = res.err }
-			end
-			runChunk(last + 1)
-		end)
-	end
-
-	runChunk(1)
-end
-
--- Undo for a batch. REST reopen is idempotent, so this is one command from the
--- panel and N sequential requests here, which keeps the retry semantics of the
--- single-task path.
-local function opTasksReopenMany(args, done)
-	local order = cleanIds(args and args.ids)
-	if #order == 0 then
-		done({ ok = false, err = { kind = "validation", status = 0, message = "ids" } })
-		return
-	end
-	local token = resolveToken()
-	if token == nil then
-		done({ ok = false, err = { kind = "config", status = 0, message = "missing token" } })
-		return
-	end
-	local job = current
-	local completed, failed = {}, {}
-	local i = 0
-	local function step()
-		if job ~= nil and job.settled then
-			return
-		end
-		i = i + 1
-		if i > #order then
-			for _, id in ipairs(completed) do
-				patchInViews(id, { checked = false })
-			end
-			refreshCounts()
-			publish()
-			persist()
-			done({
-				ok = #failed == 0,
-				err = failed[1] and failed[1].err or nil,
-				data = { completed = completed, failed = failed, count = #completed },
-			})
-			if #completed > 0 then
-				-- Reopened tasks may belong to a filter view they were dropped from.
-				enqueueInternal("tasks.refetch", {})
-			end
-			return
-		end
-		local id = order[i]
-		retryTransient(function(c)
-			api.reopenTask(token, id, c)
-		end, function(r)
-			if r.ok then
-				completed[#completed + 1] = id
-			else
-				failed[#failed + 1] = { id = id, err = r.err }
-			end
-			step()
-		end)
-	end
-	step()
-end
-
--- Swap an optimistic row for the server id Sync reported. Kept for the panel's
--- current task list and for every cached view the temp id may have reached.
 local function replacePending(uuid, realId)
-	local temp = "tmp-" .. uuid
-	local function fix(list)
-		if type(list) ~= "table" then
-			return
-		end
-		for _, t in ipairs(list) do
-			if t.id == temp then
-				if type(realId) == "string" and realId ~= "" then
-					t.id = realId
-					t.url = "https://app.todoist.com/app/task/" .. realId
-				end
-				t.pending = nil
-				t.uuid = nil
-			end
-		end
-	end
-	fix(snapshot.tasks)
-	for _, v in pairs(snapshot.views) do
-		fix(type(v) == "table" and v.tasks or nil)
-	end
+	reconcile.replacePending(snapshot, uuid, realId)
 end
 
 -- One queued item per service turn: the command queue already serialises
@@ -1896,9 +1405,9 @@ local function handleOp(op, args, done)
 	elseif op == "task.delete" then
 		opTaskDelete(args, done)
 	elseif op == "tasks.complete_many" then
-		opTasksCompleteMany(args, done)
+		batchOps.completeMany(args, done)
 	elseif op == "tasks.reopen_many" then
-		opTasksReopenMany(args, done)
+		batchOps.reopenMany(args, done)
 	elseif op == "outbox.drain" then
 		opOutboxDrain(done)
 	else
