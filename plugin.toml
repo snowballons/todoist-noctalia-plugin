@@ -52,6 +52,13 @@ options = [
 ]
 
 [[setting]]
+key = "apply_defaults"
+type = "bool"
+label_key = "settings.apply_defaults.label"
+description_key = "settings.apply_defaults.description"
+default = false
+
+[[setting]]
 key = "cache_tasks"
 type = "bool"
 label_key = "settings.cache_tasks.label"

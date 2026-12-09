@@ -44,6 +44,10 @@
     "p4": "Priority 4"
   },
   "settings": {
+    "apply_defaults": {
+      "description": "Pre-select the default project, labels and priority in the panel's task composer. Quick Add in the launcher is unchanged.",
+      "label": "Apply defaults in the composer"
+    },
     "cache_tasks": {
       "description": "Stores the last loaded tasks in plain text on this computer so the panel can paint before the first request.",
       "label": "Keep tasks locally"
@@ -222,6 +226,23 @@
         "fail": "Last check failed: {kind}",
         "ok": "Connected.",
         "unknown": "Not checked yet."
+      },
+      "composer": {
+        "close": "Close picker",
+        "create": "Create \"{name}\"",
+        "due": "Due",
+        "due_ph": "e.g. tomorrow 9am",
+        "filter_ph": "Filter...",
+        "labels": "Labels",
+        "none": "None",
+        "no_labels": "No labels",
+        "no_project": "Any project",
+        "no_section": "No section",
+        "priority": "Priority",
+        "project": "Project",
+        "section": "Section",
+        "section_needs_project": "Pick a project first",
+        "token_cleared": "Added from text."
       },
       "complete_subtasks": "Complete (+{count})",
       "subtask": "Sub-task",

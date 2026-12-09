@@ -110,6 +110,18 @@ and draft input text across closes.
   away behind long task lists. Supports expanding multiline text, `Ctrl+Enter` submission,
   and a toggled multiline description field (icon or setting). Todoist parses the text,
   so `buy milk tomorrow p1 #Errands` works as-is.
+- **Structured composer** — the four chips under the dock (`#` project, `/`
+  section, `@` label, `p` priority) open filterable pickers. Picking anything
+  switches the dock from Quick Add to a structured create, which also shows a due
+  field and sends project/section/label ids instead of relying on Todoist's text
+  parser. Labels are multi-select. Typing `#`, `@` or `/` at the end of the text
+  suggests matches and turns the chosen one into a chip; the token is removed from
+  the text. A project, section, or label that does not exist yet can be created
+  from its picker; an existing name is reused rather than duplicated. With no
+  selection the text still goes through Quick Add unchanged.
+- **Default chips** — `apply_defaults` pre-selects `default_project`,
+  `default_labels`, and `default_priority` in the composer. They stay hints only
+  when the setting is off.
 
 ### Launcher
 
@@ -136,6 +148,7 @@ Settings → Bar. Its checklist glyph toggles the panel.
 | `default_project` | `string` | *(empty)* | Shown as a hint under the panel's Quick Add field. Not appended to the text. |
 | `default_labels` | `string_list` | *(empty)* | Shown as a hint under the panel's Quick Add field. Not appended to the text. |
 | `default_priority` | `select` | `none` | Shown as a hint under the panel's Quick Add field. Not appended to the text. |
+| `apply_defaults` | `bool` | `false` | Pre-select the three defaults above in the structured composer instead of only showing them as hints. |
 | `cache_tasks` | `bool` | `false` | Cache the last loaded tasks to disk so the panel paints before the first request completes. |
 | `reminders_enabled` | `bool` | `false` | Notify before timed due dates and run the overdue digest. |
 | `reminder_lead_minutes` | `int` | `15` | Minutes before a timed due date to notify; `0` means at the due time. |

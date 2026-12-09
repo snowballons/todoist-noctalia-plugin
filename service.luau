@@ -11,6 +11,7 @@ local api = require("./lib/api.luau")
 local cache = require("./lib/cache.luau")
 local dates = require("./lib/dates.luau")
 local reminderEngineModule = require("./lib/reminder_engine.luau")
+local entityOpsModule = require("./lib/entity_ops.luau")
 
 local SCHEMA = 1
 local WATCHDOG_MS = 30000 -- documented http() has no timeout
@@ -158,6 +159,15 @@ local reminderEngine = reminderEngineModule.new({
 	openPanel = function()
 		noctalia.togglePanel("snowballons/todoist-manager:manager")
 	end,
+})
+
+-- Create-project / -section / -label, used by the composer pickers.
+local entityOps = entityOpsModule.new({
+	getSnapshot = function()
+		return snapshot
+	end,
+	publish = publish,
+	resolveToken = resolveToken,
 })
 
 local function setActiveView(key)
@@ -1605,6 +1615,12 @@ local function handleOp(op, args, done)
 		opTasksSearch(args, done)
 	elseif op == "reminders.refresh" then
 		opRemindersRefresh(done)
+	elseif op == "project.create" then
+		entityOps.createProject(args, done)
+	elseif op == "section.create" then
+		entityOps.createSection(args, done)
+	elseif op == "label.create" then
+		entityOps.createLabel(args, done)
 	elseif op == "meta.load" then
 		opMetaLoad(args, done)
 	elseif op == "task.create" then

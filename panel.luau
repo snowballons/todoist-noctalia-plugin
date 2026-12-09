@@ -9,6 +9,7 @@ local theme = require("./lib/theme.luau")
 local uiOnboarding = require("./lib/ui_onboarding.luau")
 local uiHelp = require("./lib/ui_help.luau")
 local uiNav = require("./lib/ui_nav.luau")
+local uiComposer = require("./lib/ui_composer.luau")
 
 noctalia.setUpdateInterval(1000)
 
@@ -32,10 +33,6 @@ local expandedDescId = nil -- task id whose description is expanded inline
 
 local statusText = nil
 local statusKind = nil -- nil | "ok" | "err" | "warn"
-local quickText = ""
-local quickDesc = ""
-local showQuickDesc = nil
-local quickKey = 0
 
 -- Search. Local matching runs on every keystroke against the cached views;
 -- the server query is debounced because the client allows one command in
@@ -76,6 +73,27 @@ local subtaskKey = 0
 local render
 local defaultsSummary
 local enterSelect, exitSelect, completeSelected
+
+-- The composer owns Quick Add, the chip pickers and the token shortcuts. It
+-- stays panel-local state (never published) and is rebuilt with this entry.
+local composer = uiComposer.new({
+	snap = function()
+		return snap
+	end,
+	send = function(op, args)
+		return client.send(op, args)
+	end,
+	busy = function()
+		return client.busy()
+	end,
+	rerender = function()
+		render()
+	end,
+	setStatus = setStatus,
+	defaultsSummary = function()
+		return defaultsSummary()
+	end,
+})
 
 local function view()
 	return snap.view or "today"
@@ -275,30 +293,6 @@ local function openProject(id)
 	expandedDescId = nil
 	subtaskParentId = nil
 	if client.send("tasks.fetch", { view = "project", project_id = id }) then
-		render()
-	end
-end
-
-local function isQuickDescVisible()
-	if showQuickDesc ~= nil then
-		return showQuickDesc
-	end
-	return noctalia.getConfig("quick_add_description") == true
-end
-
-local function submitQuick()
-	local text = noctalia.string.trim(quickText)
-	if text == "" or client.busy() then
-		return
-	end
-	local note = nil
-	if isQuickDescVisible() and noctalia.string.trim(quickDesc) ~= "" then
-		note = noctalia.string.trim(quickDesc)
-	end
-	if client.send("task.create", { text = text, note = note }) then
-		quickText = ""
-		quickDesc = ""
-		quickKey = quickKey + 1
 		render()
 	end
 end
@@ -986,90 +980,6 @@ local function undoRow()
 			onClick = clearUndo,
 		}),
 	})
-end
-
-local function quickAddBlock()
-	local descOpen = isQuickDescVisible()
-	local inputs = {
-		ui.input({
-			key = "quick" .. tostring(quickKey),
-			value = "",
-			multiline = true,
-			placeholder = noctalia.tr("ui.panel.quick.placeholder"),
-			flexGrow = 1,
-			controlSize = "md",
-			enabled = not client.busy(),
-			onChange = function(text)
-				quickText = text or ""
-			end,
-			onSubmit = function()
-				submitQuick()
-			end,
-		}),
-	}
-	if descOpen then
-		inputs[#inputs + 1] = ui.input({
-			key = "quickdesc" .. tostring(quickKey),
-			value = quickDesc,
-			multiline = true,
-			placeholder = noctalia.tr("ui.panel.quick.description_ph"),
-			flexGrow = 1,
-			controlSize = "md",
-			enabled = not client.busy(),
-			onChange = function(text)
-				quickDesc = text or ""
-			end,
-		})
-	end
-
-	local items = {
-		ui.separator({ key = "qa-sep" }),
-		ui.row({ key = "qa-row", gap = 6, align = "center" }, {
-			ui.column({ gap = 4, flexGrow = 1 }, inputs),
-			ui.button({
-				glyph = "align-left",
-				variant = descOpen and "secondary" or "ghost",
-				controlSize = "md",
-				tooltip = noctalia.tr("ui.panel.quick.toggle_desc"),
-				enabled = not client.busy(),
-				onClick = function()
-					showQuickDesc = not descOpen
-					render()
-				end,
-			}),
-			ui.button({
-				glyph = "plus",
-				text = noctalia.tr("ui.panel.quick.add"),
-				variant = "primary",
-				controlSize = "md",
-				tooltip = noctalia.tr("ui.panel.quick.add_tooltip"),
-				-- Text inputs are uncontrolled and do not re-render on keystroke,
-				-- so diff-driven enabled stays false while typing. Gate on busy only.
-				enabled = not client.busy(),
-				onClick = function()
-					submitQuick()
-				end,
-			}),
-		}),
-		ui.label({
-			key = "qa-hint",
-			text = noctalia.tr("ui.panel.quick.hint"),
-			fontSize = 11,
-			color = MUTED,
-			maxLines = 2,
-		}),
-	}
-	local summary = defaultsSummary()
-	if summary then
-		items[#items + 1] = ui.label({
-			key = "qa-defaults",
-			text = noctalia.tr("ui.panel.quick.defaults", { summary = summary }),
-			fontSize = 11,
-			color = MUTED,
-			maxLines = 1,
-		})
-	end
-	return ui.column({ key = "qa-block", gap = 6 }, items)
 end
 
 -- Rebuild the hierarchy from the flat view the API returns. A node is a root
@@ -1812,7 +1722,7 @@ local function footer()
 	if mode == "select" then
 		items[#items + 1] = selectBar()
 	elseif snap.token_configured ~= false and mode == "list" and view() ~= "completed" then
-		items[#items + 1] = quickAddBlock()
+		items[#items + 1] = composer.render()
 	end
 
 	if banner then
@@ -1931,7 +1841,6 @@ noctalia.state.watch("evt.panel", function(msg)
 		elseif msg.unknown_outcome then
 			setStatus("warn", noctalia.tr("err.unknown_outcome"))
 			noctalia.notifyError(noctalia.tr("notify.unknown"), noctalia.tr("err.unknown_outcome"))
-			quickKey = quickKey + 1
 		else
 			setStatus("err", errText(msg.err))
 			noctalia.notifyError(noctalia.tr("notify.failed"), errText(msg.err))
@@ -2030,6 +1939,19 @@ noctalia.state.watch("evt.panel", function(msg)
 			setStatus("err", editErr)
 		end
 		render()
+	elseif op == "project.create" or op == "section.create" or op == "label.create" then
+		local kind = op:match("^(%a+)%.create$")
+		if msg.ok then
+			snap.error = nil
+			statusKind, statusText = nil, nil
+			composer.onCreated(kind, msg.data)
+		elseif msg.unknown_outcome then
+			setStatus("warn", noctalia.tr("err.unknown_outcome"))
+			render()
+		else
+			setStatus("err", errText(msg.err))
+			render()
+		end
 	elseif op == "meta.load" then
 		if not msg.ok then
 			setStatus("warn", errText(msg.err))
@@ -2069,13 +1991,13 @@ function onOpen(_context)
 			mode = session.mode
 		end
 		if type(session.quickText) == "string" and session.quickText ~= "" then
-			quickText = session.quickText
+			composer.setText(session.quickText)
 		end
 		if type(session.quickDesc) == "string" and session.quickDesc ~= "" then
-			quickDesc = session.quickDesc
+			composer.setDescription(session.quickDesc)
 		end
 		if session.showQuickDesc ~= nil then
-			showQuickDesc = session.showQuickDesc
+			composer.setShowDescription(session.showQuickDesc)
 		end
 	end
 
@@ -2114,9 +2036,9 @@ function onClose()
 	noctalia.state.set("panel_session", {
 		mode = (mode ~= "help") and mode or "list",
 		view = snap.view,
-		quickText = quickText,
-		quickDesc = quickDesc,
-		showQuickDesc = showQuickDesc,
+		quickText = composer.text(),
+		quickDesc = composer.description(),
+		showQuickDesc = composer.showDescription(),
 	})
 end
 

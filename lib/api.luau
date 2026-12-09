@@ -452,6 +452,47 @@ function M.deleteTask(token, id, cb)
 	M.request(token, "DELETE", "/tasks/" .. tostring(id), nil, cb)
 end
 
+-- ── entity creation ───────────────────────────────────────────
+-- POST /projects { name, color?, parent_id? }, POST /sections
+-- { project_id, name }, POST /labels { name }. Each returns the new object.
+function M.createProject(token, fields, cb)
+	local name = noctalia.string.trim(tostring((fields and fields.name) or ""))
+	if name == "" then
+		cb(invalid("createProject requires a name"))
+		return
+	end
+	local body = { name = name }
+	if type(fields.color) == "string" and fields.color ~= "" then
+		body.color = fields.color
+	end
+	if type(fields.parent_id) == "string" and fields.parent_id ~= "" then
+		body.parent_id = fields.parent_id
+	end
+	M.request(token, "POST", "/projects", body, cb)
+end
+
+function M.createSection(token, projectId, name, cb)
+	name = noctalia.string.trim(tostring(name or ""))
+	if type(projectId) ~= "string" or projectId == "" then
+		cb(invalid("createSection requires a project_id"))
+		return
+	end
+	if name == "" then
+		cb(invalid("createSection requires a name"))
+		return
+	end
+	M.request(token, "POST", "/sections", { project_id = projectId, name = name }, cb)
+end
+
+function M.createLabel(token, name, cb)
+	name = noctalia.string.trim(tostring(name or ""))
+	if name == "" then
+		cb(invalid("createLabel requires a name"))
+		return
+	end
+	M.request(token, "POST", "/labels", { name = name }, cb)
+end
+
 -- ── Phase 2: extra reads ────────────────────────────────────────
 function M.listLabels(token, cb)
 	getAll(token, "/labels", {}, cb)
