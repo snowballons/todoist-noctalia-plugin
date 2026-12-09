@@ -37,7 +37,6 @@ function M.new(env)
 		picker = nil, -- { kind, filter, key }
 		meta_asked = false,
 		defaults_applied = false,
-		pending_create = nil, -- { kind, name }
 	}
 
 	local function snap()
@@ -134,7 +133,6 @@ function M.new(env)
 		c.priority = nil
 		c.meta_asked = false
 		c.defaults_applied = false
-		c.pending_create = nil
 		c.key = c.key + 1
 	end
 
@@ -143,7 +141,7 @@ function M.new(env)
 	-- needs them. send() may refuse while another command is in flight; the
 	-- flag stays false so a later render retries.
 	local function ensureMeta()
-		if c.meta_asked or not c.project_id and c.picker == nil then
+		if c.meta_asked or (not c.project_id and c.picker == nil) then
 			return
 		end
 		if c.picker ~= nil and c.picker.kind ~= "label" and c.picker.kind ~= "section" then
@@ -222,7 +220,6 @@ function M.new(env)
 			ok = env.send("section.create", { name = trim(name), project_id = c.project_id })
 		end
 		if ok then
-			c.pending_create = { kind = kind, name = trim(name) }
 			c.picker = nil
 			env.rerender()
 		end
@@ -237,28 +234,50 @@ function M.new(env)
 		return false
 	end
 
+	local function buildFilteredRows(list, filter, opts)
+		local rows = {}
+		local shown = 0
+		for _, item in ipairs(list or {}) do
+			if matches(item.name, filter) and shown < MAX_RESULTS then
+				shown = shown + 1
+				rows[#rows + 1] = ui.button({
+					key = opts.keyPrefix .. tostring(item.id),
+					text = opts.labelFor(item),
+					glyph = opts.glyph,
+					variant = "ghost",
+					contentAlign = "start",
+					controlSize = "sm",
+					enabled = not env.busy(),
+					onClick = function()
+						opts.onPick(item)
+					end,
+				})
+			end
+		end
+		if filter ~= "" and not hasExact(list, filter) then
+			rows[#rows + 1] = ui.button({
+				key = opts.createKey,
+				text = noctalia.tr("ui.panel.composer.create", { name = filter }),
+				glyph = "plus",
+				variant = "ghost",
+				contentAlign = "start",
+				controlSize = "sm",
+				enabled = not env.busy(),
+				onClick = opts.onCreate,
+			})
+		end
+		return rows
+	end
+
 	local function resultRows()
 		local picker = c.picker
 		if picker == nil then
 			return {}
 		end
-		local rows = {}
 		local filter = trim(picker.filter)
 
-		local function add(labelText, glyph, onClick, key)
-			rows[#rows + 1] = ui.button({
-				key = key,
-				text = labelText,
-				glyph = glyph,
-				variant = "ghost",
-				contentAlign = "start",
-				controlSize = "sm",
-				enabled = not env.busy(),
-				onClick = onClick,
-			})
-		end
-
 		if picker.kind == "priority" then
+			local rows = {}
 			local options = {
 				{ value = 1, label = "priority.p1" },
 				{ value = 2, label = "priority.p2" },
@@ -267,9 +286,17 @@ function M.new(env)
 				{ value = 0, label = "ui.panel.composer.none" },
 			}
 			for _, o in ipairs(options) do
-				add(noctalia.tr(o.label), nil, function()
-					choose("priority", o.value)
-				end, "pk" .. tostring(o.value))
+				rows[#rows + 1] = ui.button({
+					key = "pk" .. tostring(o.value),
+					text = noctalia.tr(o.label),
+					variant = "ghost",
+					contentAlign = "start",
+					controlSize = "sm",
+					enabled = not env.busy(),
+					onClick = function()
+						choose("priority", o.value)
+					end,
+				})
 			end
 			return rows
 		end
@@ -287,67 +314,58 @@ function M.new(env)
 				end
 				return string.lower(a.name or "") < string.lower(b.name or "")
 			end)
-			local shown = 0
-			for _, p in ipairs(list) do
-				if matches(p.name, filter) and shown < MAX_RESULTS then
-					shown = shown + 1
-					add((p.inbox and ("[Inbox]  " .. p.name) or p.name), nil, function()
-						choose("project", p.id)
-					end, "pj" .. tostring(p.id))
-				end
-			end
-			if filter ~= "" and not hasExact(list, filter) then
-				add(noctalia.tr("ui.panel.composer.create", { name = filter }), "plus", function()
+			return buildFilteredRows(list, filter, {
+				keyPrefix = "pj",
+				labelFor = function(p)
+					return p.inbox and ("[Inbox]  " .. p.name) or p.name
+				end,
+				onPick = function(p)
+					choose("project", p.id)
+				end,
+				createKey = "pj-new",
+				onCreate = function()
 					requestCreate("project", filter)
-				end, "pj-new")
-			end
-			return rows
+				end,
+			})
 		end
 
 		if picker.kind == "label" then
-			local list = snap().labels or {}
-			local shown = 0
-			for _, l in ipairs(list) do
-				if matches(l.name, filter) and shown < MAX_RESULTS then
-					shown = shown + 1
-					local on = c.labels[l.name] == true
-					add((on and "✓ " or "") .. tostring(l.name), nil, function()
-						choose("label", l.id, l.name)
-					end, "lb" .. tostring(l.id))
-				end
-			end
-			if filter ~= "" and not hasExact(list, filter) then
-				add(noctalia.tr("ui.panel.composer.create", { name = filter }), "plus", function()
+			return buildFilteredRows(snap().labels or {}, filter, {
+				keyPrefix = "lb",
+				labelFor = function(l)
+					return (c.labels[l.name] == true and "✓ " or "") .. tostring(l.name)
+				end,
+				onPick = function(l)
+					choose("label", l.id, l.name)
+				end,
+				createKey = "lb-new",
+				onCreate = function()
 					requestCreate("label", filter)
-				end, "lb-new")
-			end
-			return rows
+				end,
+			})
 		end
 
 		if picker.kind == "section" then
 			if c.project_id == nil then
-				rows[#rows + 1] = ui.label({ text = noctalia.tr("ui.panel.composer.section_needs_project"), color = MUTED, fontSize = 11 })
-				return rows
+				return { ui.label({ text = noctalia.tr("ui.panel.composer.section_needs_project"), color = MUTED, fontSize = 11 }) }
 			end
 			local list = (snap().sections or {})[c.project_id] or {}
-			local shown = 0
-			for _, s in ipairs(list) do
-				if matches(s.name, filter) and shown < MAX_RESULTS then
-					shown = shown + 1
-					add(s.name, nil, function()
-						choose("section", s.id)
-					end, "sc" .. tostring(s.id))
-				end
-			end
-			if filter ~= "" and not hasExact(list, filter) then
-				add(noctalia.tr("ui.panel.composer.create", { name = filter }), "plus", function()
+			return buildFilteredRows(list, filter, {
+				keyPrefix = "sc",
+				labelFor = function(s)
+					return s.name
+				end,
+				onPick = function(s)
+					choose("section", s.id)
+				end,
+				createKey = "sc-new",
+				onCreate = function()
 					requestCreate("section", filter)
-				end, "sc-new")
-			end
-			return rows
+				end,
+			})
 		end
 
-		return rows
+		return {}
 	end
 
 	local function pickerBlock()
@@ -425,7 +443,6 @@ function M.new(env)
 	end
 
 	local function tokenRows(token)
-		local rows = {}
 		local filter = trim(token.prefix)
 		local list, kind
 		if token.trigger == "#" then
@@ -435,49 +452,32 @@ function M.new(env)
 		else
 			list, kind = (snap().sections or {})[c.project_id] or {}, "section"
 		end
-		local shown = 0
-		for _, item in ipairs(list) do
-			if matches(item.name, filter) and shown < MAX_RESULTS then
-				shown = shown + 1
-				rows[#rows + 1] = ui.button({
-					key = "tk" .. tostring(item.id),
-					text = item.name,
-					glyph = (kind == "project" and "folder") or (kind == "label" and "tag") or "list",
-					variant = "ghost",
-					contentAlign = "start",
-					controlSize = "sm",
-					enabled = not env.busy(),
-					onClick = function()
-						c.text = token.start > 1 and c.text:sub(1, token.start - 1) or ""
-						c.key = c.key + 1
-						if kind == "project" then
-							choose("project", item.id)
-						elseif kind == "label" then
-							choose("label", item.id, item.name)
-						else
-							choose("section", item.id)
-						end
-					end,
-				})
-			end
+		local function consumeToken()
+			c.text = token.start > 1 and c.text:sub(1, token.start - 1) or ""
+			c.key = c.key + 1
 		end
-		if filter ~= "" and not hasExact(list, filter) then
-			rows[#rows + 1] = ui.button({
-				key = "tk-new",
-				text = noctalia.tr("ui.panel.composer.create", { name = filter }),
-				glyph = "plus",
-				variant = "ghost",
-				contentAlign = "start",
-				controlSize = "sm",
-				enabled = not env.busy(),
-				onClick = function()
-					c.text = token.start > 1 and c.text:sub(1, token.start - 1) or ""
-					c.key = c.key + 1
-					requestCreate(kind, filter)
-				end,
-			})
-		end
-		return rows
+		return buildFilteredRows(list, filter, {
+			keyPrefix = "tk",
+			glyph = (kind == "project" and "folder") or (kind == "label" and "tag") or "list",
+			labelFor = function(item)
+				return item.name
+			end,
+			onPick = function(item)
+				consumeToken()
+				if kind == "project" then
+					choose("project", item.id)
+				elseif kind == "label" then
+					choose("label", item.id, item.name)
+				else
+					choose("section", item.id)
+				end
+			end,
+			createKey = "tk-new",
+			onCreate = function()
+				consumeToken()
+				requestCreate(kind, filter)
+			end,
+		})
 	end
 
 	-- ── submit ──────────────────────────────────────────────────
@@ -726,7 +726,6 @@ function M.new(env)
 			c.section_id = data.id
 			c.section_name = data.name or c.section_name
 		end
-		c.pending_create = nil
 		env.rerender()
 		return true
 	end
