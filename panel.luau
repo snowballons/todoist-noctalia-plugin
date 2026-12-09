@@ -74,6 +74,14 @@ local render
 local defaultsSummary
 local enterSelect, exitSelect, completeSelected
 
+local function setStatus(kind, text)
+	statusKind = kind
+	statusText = text
+	if open then
+		render()
+	end
+end
+
 -- The composer owns Quick Add, the chip pickers and the token shortcuts. It
 -- stays panel-local state (never published) and is rebuilt with this entry.
 local composer = uiComposer.new({
@@ -123,14 +131,6 @@ local function selIdx(raw, n)
 		return i + 1
 	end
 	return n
-end
-
-local function setStatus(kind, text)
-	statusKind = kind
-	statusText = text
-	if open then
-		render()
-	end
 end
 
 local function errText(err)
